@@ -253,7 +253,7 @@ void GraphEngine::setPdcEnabled(bool enabled)
 
 void GraphEngine::prepare()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     suspendProcessingAndDrainUnlocked();
 
     try
@@ -267,12 +267,32 @@ void GraphEngine::prepare()
             return;
         }
 
+        std::vector<std::shared_ptr<Node>> nodesToPrepare;
+        nodesToPrepare.reserve(schedule_.size());
         for (const auto& id : schedule_)
         {
-            auto node = getNodeUnlocked(id);
-            if (node)
-                node->prepare(sampleRate_, blockSize_);
+            if (auto node = getNodeUnlocked(id))
+                nodesToPrepare.push_back(std::move(node));
         }
+        const double prepareRate = sampleRate_;
+        const int prepareBlock = blockSize_;
+
+        // Plugin prepareToPlay may need the message thread (JUCE's VST3 wrapper
+        // takes a MessageManagerLock). Holding mutex_ across it deadlocks with
+        // the UI thread, which reads the graph (getConnections) while painting.
+        // Audio stays suspended meanwhile, so releasing the lock is safe here.
+        lock.unlock();
+        try
+        {
+            for (const auto& node : nodesToPrepare)
+                node->prepare(prepareRate, prepareBlock);
+        }
+        catch (...)
+        {
+            lock.lock();
+            throw; // handled by the outer catch, which needs the lock
+        }
+        lock.lock();
 
         auto runtime = std::make_shared<RuntimeState>();
         runtime->sampleRate = sampleRate_;
@@ -316,7 +336,11 @@ void GraphEngine::prepare()
 
                 const auto sourceRuntimeIt = runtime->indexByNodeId.find(toKey(sourceEntry.id));
                 if (sourceRuntimeIt != runtime->indexByNodeId.end())
-                    targetRuntimeNode.inputIndices.push_back(sourceRuntimeIt->second);
+                {
+                    InputEdge edge;
+                    edge.source = sourceRuntimeIt->second;
+                    targetRuntimeNode.inputs.push_back(std::move(edge));
+                }
             }
         }
 
@@ -336,45 +360,47 @@ void GraphEngine::prepare()
             runtime->outputNodeIndex = runtime->nodes.size() - 1;
         }
 
-        // Plugin Delay Compensation: walk the topologically-sorted schedule
-        // and propagate the maximum upstream latency (node latencySamples()
-        // plus the longest feeding chain) to each node. The path with the
-        // largest total latency gets zero compensation; every other path is
-        // delayed by the difference so parallel chains stay sample-aligned.
+        // Plugin Delay Compensation: walk the topologically-sorted schedule and
+        // compute the latency accumulated along every path. Where several
+        // branches meet at a node, the branches that arrive early are delayed
+        // (per edge) by the difference to the slowest one, so they stay
+        // sample-aligned. Nodes with a single input are never delayed.
         runtime->pdcEnabled = pdcEnabled_;
-        if (pdcEnabled_)
         {
+            constexpr int kMaxPdcChannels = 8;
             std::vector<int> pathLatency(runtime->nodes.size(), 0);
             for (size_t i = 0; i < runtime->nodes.size(); ++i)
             {
                 auto& rn = runtime->nodes[i];
                 int maxUpstream = 0;
-                for (const auto srcIdx : rn.inputIndices)
+                for (const auto& edge : rn.inputs)
                 {
-                    if (srcIdx < pathLatency.size())
-                        maxUpstream = std::max(maxUpstream, pathLatency[srcIdx]);
+                    if (edge.source < pathLatency.size())
+                        maxUpstream = std::max(maxUpstream, pathLatency[edge.source]);
                 }
+
+                if (pdcEnabled_)
+                {
+                    for (auto& edge : rn.inputs)
+                    {
+                        const int sourceLatency = edge.source < pathLatency.size() ? pathLatency[edge.source] : 0;
+                        edge.delaySamples = std::max(0, maxUpstream - sourceLatency);
+                        if (edge.delaySamples > 0)
+                        {
+                            edge.ring.setSize(kMaxPdcChannels, edge.delaySamples, false, false, true);
+                            edge.ring.clear();
+                            edge.writePos = 0;
+                        }
+                    }
+                }
+
                 const int selfLatency = rn.node ? rn.node->latencySamples() : 0;
-                const int total = maxUpstream + std::max(0, selfLatency);
-                pathLatency[i] = total;
+                pathLatency[i] = maxUpstream + std::max(0, selfLatency);
             }
 
-            const int maxLatency = pathLatency.empty()
-                ? 0
-                : *std::max_element(pathLatency.begin(), pathLatency.end());
-            for (size_t i = 0; i < runtime->nodes.size(); ++i)
-            {
-                auto& rn = runtime->nodes[i];
-                rn.compensationSamples = std::max(0, maxLatency - pathLatency[i]);
-                if (rn.compensationSamples > 0)
-                {
-                    rn.pdcDelayBuffer.setSize(maxProcessChannels,
-                                              rn.compensationSamples + std::max(1, blockSize_),
-                                              false, false, true);
-                    rn.pdcDelayBuffer.clear();
-                    rn.pdcWritePos = 0;
-                }
-            }
+            latencySamples_.store(runtime->hasOutputNode && runtime->outputNodeIndex < pathLatency.size()
+                                      ? pathLatency[runtime->outputNodeIndex]
+                                      : 0);
         }
 
         runtimeState_.store(std::move(runtime), std::memory_order_release);
@@ -470,8 +496,9 @@ int GraphEngine::process(juce::AudioBuffer<float>& buffer, const std::uint64_t* 
         runtimeNode.inputBuffer.clear();
 
         // Populate the node's input buffer from upstream sources (or the host
-        // bus for the input node). Sources are summed so parallel paths mix.
-        if (runtimeNode.inputIndices.empty())
+        // bus for the input node). Sources are summed so parallel paths mix;
+        // an edge with a PDC delay passes through its own ring buffer first.
+        if (runtimeNode.inputs.empty())
         {
             if (runtimeNode.receivesHostInput)
             {
@@ -486,24 +513,48 @@ int GraphEngine::process(juce::AudioBuffer<float>& buffer, const std::uint64_t* 
         }
         else
         {
-            for (const auto sourceIndex : runtimeNode.inputIndices)
+            for (auto& edge : runtimeNode.inputs)
             {
-                if (sourceIndex >= runtime->nodes.size())
+                if (edge.source >= runtime->nodes.size())
                     continue;
 
-                const auto& sourceNode = runtime->nodes[sourceIndex];
+                const auto& sourceNode = runtime->nodes[edge.source];
                 const int sourceChannels = sourceNode.numOutputChannels > 0
                                                 ? sourceNode.numOutputChannels
                                                 : numChannels;
                 const int channelsToMix = std::min(sourceChannels, nodeInputs);
+                const bool delayed = runtime->pdcEnabled && edge.delaySamples > 0;
 
                 for (int ch = 0; ch < channelsToMix; ++ch)
                 {
                     const auto* source = sourceNode.buffer.getReadPointer(ch);
                     auto* dest = runtimeNode.inputBuffer.getWritePointer(ch);
-                    if (source != nullptr && dest != nullptr)
+                    if (source == nullptr || dest == nullptr)
+                        continue;
+
+                    if (delayed && ch < edge.ring.getNumChannels())
+                    {
+                        // Every channel starts from the same write position;
+                        // the shared position advances once, after the loop.
+                        auto* ring = edge.ring.getWritePointer(ch);
+                        const int delay = edge.delaySamples;
+                        int w = edge.writePos;
+                        for (int s = 0; s < numSamples; ++s)
+                        {
+                            dest[s] += ring[w];
+                            ring[w] = source[s];
+                            if (++w >= delay)
+                                w = 0;
+                        }
+                    }
+                    else
+                    {
                         juce::FloatVectorOperations::add(dest, source, numSamples);
+                    }
                 }
+
+                if (delayed)
+                    edge.writePos = (edge.writePos + numSamples) % edge.delaySamples;
             }
         }
 
@@ -511,33 +562,6 @@ int GraphEngine::process(juce::AudioBuffer<float>& buffer, const std::uint64_t* 
             inPointers[static_cast<size_t>(ch)] = runtimeNode.inputBuffer.getWritePointer(ch);
         for (int ch = 0; ch < nodeOutputs; ++ch)
             outPointers[static_cast<size_t>(ch)] = runtimeNode.buffer.getWritePointer(ch);
-
-        // PDC: if this node sits on a shorter path than the longest chain,
-        // delay its input so it aligns sample-for-sample with the longest
-        // path. The delay line persists across blocks via pdcWritePos.
-        if (runtime->pdcEnabled && runtimeNode.compensationSamples > 0)
-        {
-            const int delay = runtimeNode.compensationSamples;
-            const int chCount = std::min(nodeInputs, runtimeNode.pdcDelayBuffer.getNumChannels());
-           for (int ch = 0; ch < chCount; ++ch)
-           {
-               auto* inputPtr = runtimeNode.inputBuffer.getWritePointer(ch);
-               auto* ring = runtimeNode.pdcDelayBuffer.getWritePointer(ch);
-               int writePos = runtimeNode.pdcWritePos;
-
-               // Push the current block into the ring, pulling out the
-               // samples that fall delay-samples behind.
-                for (int s = 0; s < numSamples; ++s)
-                {
-                    const float delayed = ring[writePos];
-                    ring[writePos] = inputPtr[s];
-                    inputPtr[s] = delayed;
-                    if (++writePos >= delay)
-                        writePos = 0;
-                }
-                runtimeNode.pdcWritePos = writePos;
-            }
-        }
 
         ProcessContext context {
             runtimeNode.buffer,

@@ -57,21 +57,30 @@ public:
     [[nodiscard]] std::vector<std::pair<NodeId, NodeId>> getConnections() const;
     [[nodiscard]] NodeId getInputNode() const;
     [[nodiscard]] NodeId getOutputNode() const;
+    /// Latency (in engine-rate samples) the graph adds between its input and
+    /// output node, from the plug-ins' reported latencies. Valid after prepare().
+    [[nodiscard]] int getLatencySamples() const noexcept { return latencySamples_.load(std::memory_order_relaxed); }
 
 private:
+    // One incoming connection. PDC delays happen per edge: when branches of
+    // different latency meet at a node, each earlier-arriving branch is
+    // delayed by the difference so all of them stay sample-aligned. A serial
+    // chain has a single edge per node and therefore needs no compensation.
+    struct InputEdge
+    {
+        size_t source = 0;
+        int delaySamples = 0;
+        juce::AudioBuffer<float> ring; // ring.getNumSamples() == delaySamples
+        int writePos = 0;
+    };
+
     struct RuntimeNode
     {
         NodeId id;
         std::shared_ptr<Node> node;
-        std::vector<size_t> inputIndices;
+        std::vector<InputEdge> inputs;
         juce::AudioBuffer<float> buffer;
         juce::AudioBuffer<float> inputBuffer;
-        // PDC delay line: compensationSamples < 0 means "this node sits on the
-        // longest path" and introduces no delay; > 0 means earlier paths are
-        // delayed by that many samples to realign with the longest chain.
-        juce::AudioBuffer<float> pdcDelayBuffer;
-        int pdcWritePos { 0 };
-        int compensationSamples { 0 };
         bool receivesHostInput = false;
         int numInputChannels = 0;
         int numOutputChannels = 0;
@@ -117,6 +126,7 @@ private:
     int blockSize_ = 0;
     bool pdcEnabled_ = true;
 
+    std::atomic<int> latencySamples_ { 0 };
     std::atomic<bool> processingSuspended_ { false };
     std::atomic<int> inFlightProcessCallbacks_ { 0 };
     mutable std::mutex inFlightCallbackMutex_;
