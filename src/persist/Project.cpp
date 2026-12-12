@@ -185,7 +185,7 @@ namespace
         return true;
     }
 
-    bool Project::save(const juce::File& file, const host::graph::GraphEngine& graph) const
+    juce::String Project::serialise(const host::graph::GraphEngine& graph) const
     {
         juce::DynamicObject::Ptr root(new juce::DynamicObject());
         root->setProperty("name", projectName);
@@ -222,6 +222,13 @@ namespace
                             juce::MemoryBlock block(stateData.data(), stateData.size());
                            nodeObj->setProperty("pluginState", block.toBase64Encoding());
                        }
+                   }
+                   else if (! vstNode->preservedState().empty())
+                   {
+                       // The plug-in failed to load this time; keep the settings it had.
+                       const auto& kept = vstNode->preservedState();
+                       juce::MemoryBlock block(kept.data(), kept.size());
+                       nodeObj->setProperty("pluginState", block.toBase64Encoding());
                    }
                }
 
@@ -270,7 +277,11 @@ namespace
         if (! outputId.isNull())
             root->setProperty("outputNodeId", outputId.toString());
 
-        const auto json = juce::JSON::toString(juce::var(root.get()), true);
-        return file.replaceWithText(json);
+        return juce::JSON::toString(juce::var(root.get()), true);
+    }
+
+    bool Project::save(const juce::File& file, const host::graph::GraphEngine& graph) const
+    {
+        return file.replaceWithText(serialise(graph));
     }
 }

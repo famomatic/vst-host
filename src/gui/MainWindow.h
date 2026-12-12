@@ -3,6 +3,7 @@
 #include <juce_gui_extra/juce_gui_extra.h>
 
 #include "audio/DeviceEngine.h"
+#include "audio/VoicemeeterBridge.h"
 #include "graph/GraphEngine.h"
 #include "gui/GraphView.h"
 #include "gui/PluginBrowser.h"
@@ -44,7 +45,8 @@ private:
     void openPreferences();
     void loadProject();
     void saveProject();
-    void rebuildGraphFromProject(const host::persist::Project& project);
+    void rebuildGraphFromProject(const host::persist::Project& project,
+                                 std::shared_ptr<host::graph::GraphEngine> targetGraph = nullptr);
     void addPluginToGraph(const host::plugin::PluginInfo& info);
     void addBuiltinNodeToGraph(const std::string& typeId);
     void minimiseToTray();
@@ -59,10 +61,24 @@ private:
     bool loadStartupGraph();
     bool loadProjectFromFile(const juce::File& file);
     void saveLastSession();
+    void backupSessionFile(const juce::File& file);
+    void saveSessionFile(const std::shared_ptr<host::graph::GraphEngine>& graph, const juce::File& file, juce::String& lastSavedJson);
     std::vector<juce::File> getDefaultPluginDirectories() const;
     void refreshTranslations();
     void showHelpDialog();
     void openPluginSettings(host::graph::GraphEngine::NodeId id);
+    // Shows what the host is busy with in the title bar (empty text restores it).
+    // Plugin instantiation runs on the message thread and can take many seconds.
+    void setLoadingStatus(const juce::String& text);
+    void refreshTitle();
+    // Voicemeeter callback mode: the host runs as an input insert inside
+    // Voicemeeter instead of using an audio device (and a virtual cable).
+    void setVoicemeeterMode(bool enable);
+    void showLaneInEditor(int strip);
+    [[nodiscard]] juce::File laneSessionFile(int strip) const;
+    void applyVoicemeeterFormat(double sampleRate, int frameSize);
+    [[nodiscard]] bool voicemeeterActive() const noexcept { return voicemeeter_ != nullptr && voicemeeter_->isRunning(); }
+    void updateLatencyReadout();
     void changeListenerCallback(juce::ChangeBroadcaster* source) override;
     void toggleConsoleWindow();
     void showConsoleWindow();
@@ -105,4 +121,36 @@ private:
     // user-triggered Open Project cannot interleave their clear/add/connect
     // sequences and corrupt the graph.
     std::mutex graphRebuildMutex_;
+
+    // Session safety. The session file is only written once the startup
+    // restore has finished, and never when that restore failed to read the
+    // file, so a half-loaded graph cannot overwrite a good session.
+    std::atomic<bool> sessionRestoreFinished_ { false };
+    std::atomic<bool> sessionLoadFailed_ { false };
+    juce::String lastSavedSessionJson_;
+
+    std::unique_ptr<host::audio::VoicemeeterBridge> voicemeeter_;
+
+    // One processing lane per Voicemeeter strip: its own graph (plug-ins are
+    // stateful) and engine. Lane 0 is the primary strip and reuses graphEngine /
+    // deviceEngine; the graph shown in the editor (graphEngine) is switchable.
+    struct VmLane
+    {
+        int strip = 0;
+        std::shared_ptr<host::graph::GraphEngine> graph;
+        std::unique_ptr<host::audio::DeviceEngine> ownEngine; // null for the primary lane
+        host::audio::DeviceEngine* engine = nullptr;
+        juce::File sessionFile;
+        juce::String lastSavedJson;
+    };
+    std::vector<std::unique_ptr<VmLane>> vmLanes_;
+    int editLaneStrip_ { 0 };
+    std::shared_ptr<host::graph::GraphEngine> primaryGraph_;
+    std::unordered_map<std::string, juce::int64> backupTimes_;
+
+    class AutosaveTimer;
+    std::unique_ptr<AutosaveTimer> autosaveTimer_;
+    class LatencyTimer;
+    std::unique_ptr<LatencyTimer> latencyTimer_;
+    juce::String statusText_, latencyText_;
 };

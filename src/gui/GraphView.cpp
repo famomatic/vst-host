@@ -25,6 +25,117 @@ namespace
     constexpr float kConnectorHitRadius = kConnectorRadius + 4.0f;
     constexpr float kNodeHorizontalSpacing = 200.0f;
     constexpr float kDefaultTop = 80.0f;
+
+    // Layered left-to-right layout used when several nodes need a position at
+    // once (project / preset load). Each node goes in a column equal to its
+    // longest distance from a source node; inside a column nodes are ordered by
+    // the average vertical position of their predecessors (fewer crossing
+    // wires), and every column is centred on a common horizontal axis.
+    std::unordered_map<std::string, juce::Point<float>>
+    computeLayeredLayout(const std::vector<juce::Uuid>& nodeIds,
+                         const std::vector<std::pair<juce::Uuid, juce::Uuid>>& connections,
+                         const juce::Uuid& inputId,
+                         const juce::Uuid& outputId)
+    {
+        const size_t n = nodeIds.size();
+        std::unordered_map<std::string, size_t> indexOf;
+        for (size_t i = 0; i < n; ++i)
+            indexOf[nodeIds[i].toString().toStdString()] = i;
+
+        std::vector<std::vector<size_t>> preds(n), succs(n);
+        std::vector<int> indegree(n, 0);
+        for (const auto& c : connections)
+        {
+            const auto f = indexOf.find(c.first.toString().toStdString());
+            const auto t = indexOf.find(c.second.toString().toStdString());
+            if (f == indexOf.end() || t == indexOf.end() || f->second == t->second)
+                continue;
+            succs[f->second].push_back(t->second);
+            preds[t->second].push_back(f->second);
+            ++indegree[t->second];
+        }
+
+        // Longest-path depth via Kahn's algorithm.
+        std::vector<int> depth(n, 0);
+        std::vector<size_t> ready;
+        for (size_t i = 0; i < n; ++i)
+            if (indegree[i] == 0)
+                ready.push_back(i);
+        for (size_t head = 0; head < ready.size(); ++head)
+        {
+            const auto u = ready[head];
+            for (const auto v : succs[u])
+            {
+                depth[v] = std::max(depth[v], depth[u] + 1);
+                if (--indegree[v] == 0)
+                    ready.push_back(v);
+            }
+        }
+
+        // Nothing is wired yet: lay the nodes out in creation order as a row
+        // (input first, output last) instead of stacking them all in one column.
+        if (succs.empty() || std::all_of(succs.begin(), succs.end(), [](const auto& v) { return v.empty(); }))
+        {
+            int column = 0;
+            for (size_t i = 0; i < n; ++i)
+            {
+                const bool isOut = ! outputId.isNull() && nodeIds[i] == outputId;
+                const bool isIn = ! inputId.isNull() && nodeIds[i] == inputId;
+                depth[i] = isIn ? 0 : (isOut ? -1 : ++column);
+            }
+            for (size_t i = 0; i < n; ++i)
+                if (depth[i] < 0)
+                    depth[i] = column + 1;
+        }
+
+        int maxDepth = 0;
+        for (size_t i = 0; i < n; ++i)
+            maxDepth = std::max(maxDepth, depth[i]);
+        // The output node always sits in the last column, the input in the first.
+        if (! outputId.isNull())
+            if (const auto it = indexOf.find(outputId.toString().toStdString()); it != indexOf.end())
+                depth[it->second] = maxDepth;
+        if (! inputId.isNull())
+            if (const auto it = indexOf.find(inputId.toString().toStdString()); it != indexOf.end())
+                depth[it->second] = 0;
+
+        std::vector<std::vector<size_t>> columns(static_cast<size_t>(maxDepth) + 1);
+        for (size_t i = 0; i < n; ++i)
+            columns[static_cast<size_t>(depth[i])].push_back(i);
+
+        const float colStep = kNodeWidth + 70.0f;
+        const float rowStep = kNodeHeight + 40.0f;
+        size_t maxRows = 1;
+        for (const auto& col : columns)
+            maxRows = std::max(maxRows, col.size());
+        const float axisY = kDefaultTop + (static_cast<float>(maxRows) * rowStep) * 0.5f;
+
+        std::vector<float> rowY(n, axisY);
+        std::unordered_map<std::string, juce::Point<float>> result;
+        for (size_t c = 0; c < columns.size(); ++c)
+        {
+            auto& col = columns[c];
+            const auto barycentre = [&](size_t i)
+            {
+                if (preds[i].empty())
+                    return -1.0f; // sources keep their original order, ahead of ordered nodes
+                float sum = 0.0f;
+                for (const auto p : preds[i])
+                    sum += rowY[p];
+                return sum / static_cast<float>(preds[i].size());
+            };
+            std::stable_sort(col.begin(), col.end(), [&](size_t a, size_t b) { return barycentre(a) < barycentre(b); });
+
+            const float height = static_cast<float>(col.size()) * rowStep;
+            for (size_t r = 0; r < col.size(); ++r)
+            {
+                const float y = axisY - height * 0.5f + static_cast<float>(r) * rowStep;
+                rowY[col[r]] = y;
+                result[nodeIds[col[r]].toString().toStdString()] = { 40.0f + static_cast<float>(c) * colStep, y };
+            }
+        }
+        return result;
+    }
 }
 
 class GraphView::NodeComponent : public juce::Component
@@ -63,6 +174,16 @@ public:
         if (displayName != newName)
         {
             displayName = newName;
+            repaint();
+        }
+    }
+
+    // Plug-in format tag ("VST2"/"VST3") drawn in the node's top-right corner.
+    void setFormatBadge(const juce::String& newBadge)
+    {
+        if (formatBadge != newBadge)
+        {
+            formatBadge = newBadge;
             repaint();
         }
     }
@@ -152,7 +273,19 @@ public:
         g.setColour(juce::Colours::white);
         const auto titleOptions = juce::FontOptions().withHeight(16.0f).withStyle("Bold");
         g.setFont(juce::Font(titleOptions));
-        g.drawFittedText(displayName, bounds.reduced(12).toNearestInt(), juce::Justification::topLeft, 2);
+        auto titleArea = bounds.reduced(12).toNearestInt();
+        if (formatBadge.isNotEmpty())
+        {
+            const auto badgeArea = juce::Rectangle<float>(bounds.getRight() - 52.0f, bounds.getY() + 8.0f, 44.0f, 18.0f);
+            g.setColour((formatBadge == "VST3" ? juce::Colours::steelblue : juce::Colours::darkorange).withAlpha(0.85f));
+            g.fillRoundedRectangle(badgeArea, 4.0f);
+            g.setColour(juce::Colours::white);
+            g.setFont(juce::Font(juce::FontOptions().withHeight(11.0f).withStyle("Bold")));
+            g.drawText(formatBadge, badgeArea.toNearestInt(), juce::Justification::centred);
+            titleArea.removeFromRight(46);
+            g.setColour(juce::Colours::white);
+        }
+        g.drawFittedText(displayName, titleArea, juce::Justification::topLeft, 2);
 
         juce::String ioText = tr("graph.io");
         ioText = ioText.replace("%1", juce::String(numInputs))
@@ -184,7 +317,10 @@ public:
 
         const auto parentPos = event.getEventRelativeTo(parent).position;
 
-        if (isPointOverOutput(parentPos))
+        // Node components are scaled by setTransform(zoom), so mouse positions
+        // relative to the parent are in zoomed screen space while the connector
+        // hit tests work in un-zoomed parent space.
+        if (isPointOverOutput(parentPos / owner.getZoom()))
         {
             draggingConnection = true;
             owner.beginConnectionDrag(nodeId, getOutputConnectorPosition());
@@ -219,16 +355,14 @@ public:
 
         if (draggingNode)
         {
-            // Move by the screen-space drag offset converted to world units
-            // (pixels / zoom) so the node tracks the cursor 1:1 regardless of
-            // zoom level. Using getOffsetFromDragStart avoids the local-frame
-            // feedback loop that caused stuttery, under-sized movement.
+            // Screen-space drag distance converted to world units (pixels / zoom).
+            // getOffsetFromDragStart() is NOT usable here: the node component is
+            // scaled by setTransform(zoom), so it reports in the component's own
+            // un-zoomed units and dividing it by zoom again under-moves the node.
             const float z = owner.getZoom();
-            const auto delta = event.getOffsetFromDragStart().toFloat() / z;
-            juce::Point<float> newWorld { dragStartWorld_.x + delta.x,
-                                           dragStartWorld_.y + delta.y };
-            newWorld.x = std::max(0.0f, newWorld.x);
-            newWorld.y = std::max(0.0f, newWorld.y);
+            const auto delta = (event.getScreenPosition() - event.getMouseDownScreenPosition()).toFloat() / z;
+            const juce::Point<float> newWorld { dragStartWorld_.x + delta.x,
+                                                dragStartWorld_.y + delta.y };
             owner.setNodePosition(nodeId, newWorld);
             owner.updateNodePositionFromWorld(nodeId, newWorld);
         }
@@ -284,6 +418,7 @@ private:
     GraphView& owner;
     NodeId nodeId;
     juce::String displayName;
+    juce::String formatBadge;
     Role nodeRole { Role::General };
     bool isSelected { false };
     int numInputs;
@@ -382,6 +517,19 @@ void GraphView::syncNodes(bool preservePositions)
     const auto outputId = graph->getOutputNode();
     int newPlacementIndex = 0;
 
+    // When several nodes need a position at once (loading a project/preset),
+    // lay them out by connection structure instead of in creation order.
+    int unplacedCount = 0;
+    for (const auto& id : nodeIds)
+    {
+        const auto key = id.toString().toStdString();
+        if (findNodeComponent(id) == nullptr && (! preservePositions || nodePositions.find(key) == nodePositions.end()))
+            ++unplacedCount;
+    }
+    std::unordered_map<std::string, juce::Point<float>> layered;
+    if (unplacedCount > 1)
+        layered = computeLayeredLayout(nodeIds, graph->getConnections(), inputId, outputId);
+
     for (const auto& id : nodeIds)
     {
         const auto key = id.toString().toStdString();
@@ -398,6 +546,7 @@ void GraphView::syncNodes(bool preservePositions)
 
         int inputs = 2;
         int outputs = 2;
+        juce::String formatBadge;
 
         if (role == NodeComponent::Role::Input)
         {
@@ -416,6 +565,7 @@ void GraphView::syncNodes(bool preservePositions)
             {
                 inputs = info->ins > 0 ? info->ins : 2;
                 outputs = info->outs > 0 ? info->outs : 2;
+                formatBadge = info->format == host::plugin::PluginFormat::VST2 ? "VST2" : "VST3";
             }
             role = NodeComponent::Role::Plugin;
         }
@@ -425,11 +575,17 @@ void GraphView::syncNodes(bool preservePositions)
         {
             auto newComponent = std::make_unique<NodeComponent>(*this, id, displayName, role, inputs, outputs);
             component = newComponent.get();
+            component->setFormatBadge(formatBadge);
             addAndMakeVisible(component);
             nodeLookup[key] = component;
             nodeComponents.push_back(std::move(newComponent));
 
-            if (! preservePositions || nodePositions.find(key) == nodePositions.end())
+            if (const auto layoutIt = layered.find(key);
+                layoutIt != layered.end() && (! preservePositions || nodePositions.find(key) == nodePositions.end()))
+            {
+                nodePositions[key] = layoutIt->second;
+            }
+            else if (! preservePositions || nodePositions.find(key) == nodePositions.end())
             {
                 const float column = static_cast<float>(newPlacementIndex % 5);
                 const float row = static_cast<float>(newPlacementIndex / 5);
@@ -450,6 +606,7 @@ void GraphView::syncNodes(bool preservePositions)
         else
         {
             component->setDisplayName(displayName);
+            component->setFormatBadge(formatBadge);
             component->setRole(role);
             component->setIO(inputs, outputs);
         }
@@ -520,10 +677,7 @@ void GraphView::updateNodePosition(NodeId id, juce::Point<float> topLeft)
     if (id.isNull())
         return;
 
-    juce::Point<float> world {
-        std::max(0.0f, topLeft.x + viewOffset.x),
-        std::max(0.0f, topLeft.y + viewOffset.y)
-    };
+    const juce::Point<float> world { topLeft.x + viewOffset.x, topLeft.y + viewOffset.y };
     const auto key = id.toString().toStdString();
     nodePositions[key] = world;
 
@@ -778,7 +932,7 @@ void GraphView::completeConnectionDragAt(juce::Point<float> position)
         if (candidate == nullptr || candidate->getId() == connectionSource)
             continue;
 
-        if (candidate->isPointOverInput(position))
+        if (candidate->isPointOverInput(position / zoom_))
         {
             targetComponent = candidate;
             break;

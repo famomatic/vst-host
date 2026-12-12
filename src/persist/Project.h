@@ -13,6 +13,8 @@ namespace host::persist
     public:
         bool load(const juce::File& file);
         bool save(const juce::File& file, const host::graph::GraphEngine& graph) const;
+        // JSON text of the given graph (what save() writes).
+        juce::String serialise(const host::graph::GraphEngine& graph) const;
 
         juce::String getProjectName() const noexcept { return projectName; }
         struct NodeDefinition

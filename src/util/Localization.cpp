@@ -27,6 +27,12 @@ namespace
         strings.set("menu.file.exit", "Exit");
 
         strings.set("menu.edit.rescan", "Rescan Plugins");
+        strings.set("menu.edit.voicemeeter", "Voicemeeter callback mode");
+        strings.set("menu.edit.voicemeeterStrip", "Voicemeeter input strip");
+        strings.set("menu.edit.voicemeeterStripItem", "Strip %1");
+        strings.set("menu.edit.voicemeeterExtra", "Also process strips");
+        strings.set("menu.edit.voicemeeterEdit", "Strip shown in editor");
+        strings.set("error.voicemeeter.title", "Voicemeeter");
         strings.set("menu.help.show", "View Help");
 
         strings.set("tray.show", "Show");
@@ -100,6 +106,8 @@ namespace
         strings.set("error.loadPreset.message", "Failed to load default preset:\n%1");
         strings.set("error.missingPlugins.title", "Missing Plugins");
         strings.set("error.missingPlugins.message", "Some plugins could not be loaded:\n%1");
+        strings.set("status.loadingPlugin", "Loading plugin: %1 ...");
+        strings.set("status.loadingStrip", "Loading Voicemeeter strip %1 ...");
         strings.set("error.loadPlugin.title", "Load Plugin");
         strings.set("error.loadPlugin.failed", "Failed to load plugin:\n%1");
         strings.set("error.loadPlugin.instantiate", "Could not instantiate the selected plugin.");
@@ -164,6 +172,12 @@ namespace
         strings.set("menu.file.exit", juce::String::fromUTF8("종료"));
 
         strings.set("menu.edit.rescan", juce::String::fromUTF8("플러그인 다시 검색"));
+        strings.set("menu.edit.voicemeeter", juce::String::fromUTF8("Voicemeeter 콜백 모드"));
+        strings.set("menu.edit.voicemeeterStrip", juce::String::fromUTF8("Voicemeeter 입력 스트립"));
+        strings.set("menu.edit.voicemeeterStripItem", juce::String::fromUTF8("스트립 %1"));
+        strings.set("menu.edit.voicemeeterExtra", juce::String::fromUTF8("추가로 처리할 스트립"));
+        strings.set("menu.edit.voicemeeterEdit", juce::String::fromUTF8("편집 중인 스트립"));
+        strings.set("error.voicemeeter.title", "Voicemeeter");
         strings.set("menu.help.show", juce::String::fromUTF8("도움말 보기"));
 
         strings.set("tray.show", juce::String::fromUTF8("창 열기"));
@@ -237,6 +251,8 @@ namespace
         strings.set("error.loadPreset.message", juce::String::fromUTF8("기본 프리셋을 불러오지 못했습니다:\n%1"));
         strings.set("error.missingPlugins.title", juce::String::fromUTF8("플러그인 누락"));
         strings.set("error.missingPlugins.message", juce::String::fromUTF8("일부 플러그인을 불러오지 못했습니다:\n%1"));
+        strings.set("status.loadingPlugin", juce::String::fromUTF8("플러그인 불러오는 중: %1 ..."));
+        strings.set("status.loadingStrip", juce::String::fromUTF8("Voicemeeter 스트립 %1 불러오는 중 ..."));
         strings.set("error.loadPlugin.title", juce::String::fromUTF8("플러그인 불러오기"));
         strings.set("error.loadPlugin.failed", juce::String::fromUTF8("플러그인을 불러오지 못했습니다:\n%1"));
         strings.set("error.loadPlugin.instantiate", juce::String::fromUTF8("선택한 플러그인을 인스턴스화할 수 없습니다."));

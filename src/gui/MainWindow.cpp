@@ -11,6 +11,8 @@
 #include <vector>
 
 #include <juce_audio_processors/juce_audio_processors.h>
+
+#include "host/PluginHost.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 
 #include "graph/Nodes/AudioIn.h"
@@ -56,7 +58,11 @@ namespace
         menuExit,
         menuHelpShow,
         menuViewConsole,
-        menuViewChainPresets
+        menuViewChainPresets,
+        menuVoicemeeter,
+        menuVoicemeeterStripBase = 100,  // + strip index: primary strip (radio)
+        menuVoicemeeterExtraBase = 200,  // + strip index: also process this strip (check)
+        menuVoicemeeterEditBase = 300    // + strip index: show this strip's graph in the editor (radio)
     };
 
    constexpr int kPluginSettingsMinWidth = 480;
@@ -143,12 +149,37 @@ private:
     MainWindow& owner;
 };
 
+// Saves the session periodically so a crash or hang loses at most a few seconds
+// of changes (plug-in settings are only captured when the session is saved).
+class MainWindow::LatencyTimer final : private juce::Timer
+{
+public:
+    explicit LatencyTimer(MainWindow& ownerIn) : owner(ownerIn) { startTimer(2000); }
+    ~LatencyTimer() override { stopTimer(); }
+
+private:
+    void timerCallback() override { owner.updateLatencyReadout(); }
+    MainWindow& owner;
+};
+
+class MainWindow::AutosaveTimer final : private juce::Timer
+{
+public:
+    explicit AutosaveTimer(MainWindow& ownerIn) : owner(ownerIn) { startTimer(15000); }
+    ~AutosaveTimer() override { stopTimer(); }
+
+private:
+    void timerCallback() override { owner.saveLastSession(); }
+    MainWindow& owner;
+};
+
 MainWindow::MainWindow()
     : juce::DocumentWindow(host::i18n::tr("app.title"), juce::Colours::darkgrey, juce::DocumentWindow::allButtons),
       graphEngine(std::make_shared<host::graph::GraphEngine>()),
       pluginScanner(std::make_shared<host::plugin::PluginScanner>()),
       deviceEngine()
 {
+    primaryGraph_ = graphEngine;
     setUsingNativeTitleBar(true);
     setResizable(true, true);
 
@@ -229,6 +260,12 @@ MainWindow::MainWindow()
         initialiseGraph();
 
     trayIcon = std::make_unique<TrayIcon>(*this);
+    autosaveTimer_ = std::make_unique<AutosaveTimer>(*this);
+    latencyTimer_ = std::make_unique<LatencyTimer>(*this);
+
+    if (config.getEngineSettings().voicemeeterEnabled)
+        juce::MessageManager::callAsync([safe = juce::Component::SafePointer<MainWindow>(this)]
+                                        { if (safe != nullptr) safe->setVoicemeeterMode(true); });
 
     refreshTranslations();
     host::i18n::manager().addChangeListener(this);
@@ -243,10 +280,17 @@ MainWindow::~MainWindow()
     // Join the background session-load thread before touching any member it
     // captures via `this`. Without this, quitting during a slow plugin load
     // would leave the thread dereferencing destroyed members.
+    autosaveTimer_.reset();
+    latencyTimer_.reset();
     if (sessionLoadThread_.joinable())
         sessionLoadThread_.join();
 
+    // Save while the Voicemeeter lanes still exist (each strip has its own
+    // session file), then stop the callback before tearing anything down.
     saveLastSession();
+    voicemeeter_.reset();
+    vmLanes_.clear();
+    graphEngine = primaryGraph_;
     saveConfiguration();
     host::i18n::manager().removeChangeListener(this);
     // Cancel any in-flight scan and join the worker before saving the cache.
@@ -312,6 +356,33 @@ juce::PopupMenu MainWindow::getMenuForIndex(int menuIndex, const juce::String&)
     else if (menuIndex == 1)
     {
         menu.addItem(menuRescan, host::i18n::tr("menu.edit.rescan"));
+        menu.addSeparator();
+        menu.addItem(menuVoicemeeter, host::i18n::tr("menu.edit.voicemeeter"),
+                     host::audio::VoicemeeterBridge::isInstalled(), voicemeeterActive());
+
+        const auto vmSettings = config.getEngineSettings();
+        const auto stripLabel = [](int i) { return host::i18n::tr("menu.edit.voicemeeterStripItem").replace("%1", juce::String(i + 1)); };
+
+        juce::PopupMenu strips;
+        for (int i = 0; i < 5; ++i)
+            strips.addItem(menuVoicemeeterStripBase + i, stripLabel(i), true, vmSettings.voicemeeterStrip == i);
+        menu.addSubMenu(host::i18n::tr("menu.edit.voicemeeterStrip"), strips);
+
+        // Strips processed in addition to the primary one, each with its own graph.
+        juce::PopupMenu extras;
+        for (int i = 0; i < 5; ++i)
+            extras.addItem(menuVoicemeeterExtraBase + i, stripLabel(i), i != vmSettings.voicemeeterStrip,
+                           i != vmSettings.voicemeeterStrip && (vmSettings.voicemeeterExtraStrips & (1 << i)) != 0);
+        menu.addSubMenu(host::i18n::tr("menu.edit.voicemeeterExtra"), extras);
+
+        // Which strip's graph the editor shows (only while Voicemeeter mode runs).
+        juce::PopupMenu edit;
+        for (int i = 0; i < 5; ++i)
+        {
+            const bool hasLane = std::any_of(vmLanes_.begin(), vmLanes_.end(), [i](const auto& lane) { return lane->strip == i; });
+            edit.addItem(menuVoicemeeterEditBase + i, stripLabel(i), voicemeeterActive() && hasLane, hasLane && editLaneStrip_ == i);
+        }
+        menu.addSubMenu(host::i18n::tr("menu.edit.voicemeeterEdit"), edit);
     }
    else if (menuIndex == 2)
    {
@@ -340,11 +411,47 @@ void MainWindow::menuItemSelected(int menuItemID, int)
             if (pluginScanner)
                 pluginScanner->scanAsync();
             break;
+        case menuVoicemeeter: setVoicemeeterMode(! voicemeeterActive()); break;
         case menuExit:      exitApplication(); break;
         case menuHelpShow:  showHelpDialog(); break;
        case menuViewConsole: toggleConsoleWindow(); break;
        case menuViewChainPresets: toggleChainPresetPanel(); break;
        default:
+            if (menuItemID >= menuVoicemeeterStripBase && menuItemID < menuVoicemeeterStripBase + 5)
+            {
+                auto settings = config.getEngineSettings();
+                settings.voicemeeterStrip = menuItemID - menuVoicemeeterStripBase;
+                settings.voicemeeterExtraStrips &= ~(1 << settings.voicemeeterStrip); // primary is never also an extra
+                config.setEngineSettings(settings);
+                if (voicemeeterActive())
+                {
+                    setVoicemeeterMode(false); // restart on the new strip
+                    setVoicemeeterMode(true);
+                }
+                else
+                {
+                    saveConfiguration();
+                }
+            }
+            else if (menuItemID >= menuVoicemeeterExtraBase && menuItemID < menuVoicemeeterExtraBase + 5)
+            {
+                auto settings = config.getEngineSettings();
+                settings.voicemeeterExtraStrips ^= (1 << (menuItemID - menuVoicemeeterExtraBase));
+                config.setEngineSettings(settings);
+                if (voicemeeterActive())
+                {
+                    setVoicemeeterMode(false); // restart with the new set of lanes
+                    setVoicemeeterMode(true);
+                }
+                else
+                {
+                    saveConfiguration();
+                }
+            }
+            else if (menuItemID >= menuVoicemeeterEditBase && menuItemID < menuVoicemeeterEditBase + 5)
+            {
+                showLaneInEditor(menuItemID - menuVoicemeeterEditBase);
+            }
             break;
     }
 }
@@ -419,6 +526,8 @@ void MainWindow::loadConfiguration()
     engineCfg.resamplerQuality = settings.resamplerQuality;
     engineCfg.pdcEnabled = settings.pdcEnabled;
     deviceEngine.setEngineConfig(engineCfg);
+    host::plugin::gPluginAsyncBlocks.store(settings.pluginAsyncBlocks);
+    host::plugin::gPluginMaxSampleRate.store(settings.pluginMaxSampleRate);
 
     if (pluginScanner)
     {
@@ -453,8 +562,11 @@ void MainWindow::saveConfiguration()
     // rather than overwriting the whole aggregate (which would reset the
     // fields not carried by EngineConfig).
     auto engineSettings = config.getEngineSettings();
-    engineSettings.sampleRate = engineCfg.sampleRate;
-    engineSettings.blockSize = engineCfg.blockSize;
+    if (! voicemeeterActive()) // in Voicemeeter mode the engine follows Voicemeeter's format; keep the configured one
+    {
+        engineSettings.sampleRate = engineCfg.sampleRate;
+        engineSettings.blockSize = engineCfg.blockSize;
+    }
     config.setEngineSettings(engineSettings);
 
     // Persist the full audio device setup (driver, input/output device, sample
@@ -496,9 +608,244 @@ std::vector<juce::File> MainWindow::getDefaultPluginDirectories() const
     return defaults;
 }
 
+juce::File MainWindow::laneSessionFile(int strip) const
+{
+    return configDirectory.getChildFile("session-strip" + juce::String(strip + 1) + ".json");
+}
+
+void MainWindow::applyVoicemeeterFormat(double sampleRate, int frameSize)
+{
+    if (! voicemeeterActive())
+        return;
+
+    // Follow Voicemeeter's format exactly: same rate and block size means the
+    // engines take their direct path (no resampling FIFOs, no added latency).
+    for (auto& lane : vmLanes_)
+    {
+        auto cfg = lane->engine->getEngineConfig();
+        cfg.sampleRate = sampleRate;
+        cfg.blockSize = frameSize;
+        lane->engine->setEngineConfig(cfg);
+
+        host::audio::DeviceInfo info;
+        info.sampleRate = sampleRate;
+        info.blockSize = frameSize;
+        info.inputChannels = 2;
+        info.outputChannels = 2;
+        lane->engine->setDeviceInfo(info);
+
+        try
+        {
+            lane->graph->setEngineFormat(sampleRate, frameSize);
+            lane->graph->prepare();
+        }
+        catch (const std::exception& e)
+        {
+            juce::Logger::writeToLog("Voicemeeter: graph prepare failed: " + juce::String(e.what()));
+            return;
+        }
+    }
+
+    voicemeeter_->setReady(sampleRate, frameSize);
+}
+
+void MainWindow::showLaneInEditor(int strip)
+{
+    for (auto& lane : vmLanes_)
+    {
+        if (lane->strip != strip)
+            continue;
+
+        editLaneStrip_ = strip;
+        graphEngine = lane->graph;
+        graphView.setGraph(graphEngine);
+        graphView.refreshGraph(false);
+        menuItemsChanged();
+        updateLatencyReadout();
+        return;
+    }
+}
+
+void MainWindow::setVoicemeeterMode(bool enable)
+{
+    if (enable == voicemeeterActive())
+        return;
+
+    auto settings = config.getEngineSettings();
+
+    if (enable)
+    {
+        // The audio device is closed: Voicemeeter delivers (and takes back) the
+        // audio itself, so the host must not also run on a device.
+        deviceManager.removeAudioCallback(&deviceEngine);
+        deviceManager.closeAudioDevice();
+
+        // Lane 0 is the primary strip and uses the main graph/engine; every extra
+        // strip gets its own engine and graph (restored from its session file).
+        vmLanes_.clear();
+        auto primary = std::make_unique<VmLane>();
+        primary->strip = settings.voicemeeterStrip;
+        primary->graph = primaryGraph_;
+        primary->engine = &deviceEngine;
+        primary->sessionFile = lastSessionFile;
+        primary->lastSavedJson = lastSavedSessionJson_;
+        vmLanes_.push_back(std::move(primary));
+
+        for (int strip = 0; strip < 5; ++strip)
+        {
+            if (strip == settings.voicemeeterStrip || (settings.voicemeeterExtraStrips & (1 << strip)) == 0)
+                continue;
+
+            auto lane = std::make_unique<VmLane>();
+            lane->strip = strip;
+            lane->graph = std::make_shared<host::graph::GraphEngine>();
+            lane->ownEngine = std::make_unique<host::audio::DeviceEngine>();
+            lane->engine = lane->ownEngine.get();
+            lane->sessionFile = laneSessionFile(strip);
+
+            host::persist::Project saved;
+            if (lane->sessionFile.existsAsFile() && saved.load(lane->sessionFile))
+            {
+                setLoadingStatus(host::i18n::tr("status.loadingStrip").replace("%1", juce::String(strip + 1)));
+                rebuildGraphFromProject(saved, lane->graph);
+                setLoadingStatus({});
+            }
+            else
+            {
+                const auto in = lane->graph->addNode(std::make_unique<host::graph::nodes::AudioInNode>());
+                const auto out = lane->graph->addNode(std::make_unique<host::graph::nodes::AudioOutNode>());
+                lane->graph->setIO(in, out);
+                lane->graph->connect(in, out);
+            }
+            lane->engine->setGraph(lane->graph);
+            vmLanes_.push_back(std::move(lane));
+        }
+
+        voicemeeter_ = std::make_unique<host::audio::VoicemeeterBridge>();
+        voicemeeter_->onFormat = [this](double rate, int frame) { applyVoicemeeterFormat(rate, frame); };
+
+        std::vector<host::audio::VoicemeeterBridge::Lane> bridgeLanes;
+        for (auto& lane : vmLanes_)
+            bridgeLanes.push_back({ lane->strip, lane->engine });
+
+        const auto error = voicemeeter_->start(bridgeLanes);
+        if (error.isNotEmpty())
+        {
+            voicemeeter_.reset();
+            vmLanes_.clear();
+            deviceManager.restartLastAudioDevice();
+            deviceManager.addAudioCallback(&deviceEngine);
+
+            settings.voicemeeterEnabled = false;
+            config.setEngineSettings(settings);
+            saveConfiguration();
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
+                                                   host::i18n::tr("error.voicemeeter.title"), error);
+            return;
+        }
+
+        editLaneStrip_ = settings.voicemeeterStrip;
+        settings.voicemeeterEnabled = true;
+    }
+    else
+    {
+        // Persist every strip's graph while the lanes still exist.
+        saveLastSession();
+
+        voicemeeter_.reset(); // stops the callback and unregisters from Voicemeeter
+
+        // The editor goes back to the primary graph; extra lanes are dropped.
+        graphEngine = primaryGraph_;
+        graphView.setGraph(graphEngine);
+        graphView.refreshGraph(false);
+        lastSavedSessionJson_ = vmLanes_.empty() ? lastSavedSessionJson_ : vmLanes_.front()->lastSavedJson;
+        vmLanes_.clear();
+
+        // Back to the configured engine format and the audio device.
+        host::audio::EngineConfig cfg = deviceEngine.getEngineConfig();
+        cfg.sampleRate = settings.sampleRate;
+        cfg.blockSize = settings.blockSize;
+        deviceEngine.setEngineConfig(cfg);
+
+        deviceManager.restartLastAudioDevice();
+        deviceManager.addAudioCallback(&deviceEngine);
+        settings.voicemeeterEnabled = false;
+    }
+
+    config.setEngineSettings(settings);
+    saveConfiguration();
+    menuItemsChanged();
+    updateLatencyReadout();
+}
+
+void MainWindow::setLoadingStatus(const juce::String& text)
+{
+    juce::Component::SafePointer<MainWindow> safeThis(this);
+    const auto apply = [safeThis, text]
+    {
+        if (safeThis == nullptr)
+            return;
+        safeThis->statusText_ = text;
+        safeThis->refreshTitle();
+    };
+
+    if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+        apply();
+    else
+        juce::MessageManager::callAsync(apply);
+}
+
+void MainWindow::refreshTitle()
+{
+    auto title = host::i18n::tr("app.title");
+    if (latencyText_.isNotEmpty())
+        title << "  [" << latencyText_ << "]";
+    if (statusText_.isNotEmpty())
+        title << " - " << statusText_;
+    setName(title);
+}
+
+// Estimated round-trip latency added by this host: the plug-in chain (as the
+// plug-ins report it), the device buffers, and - only when device and engine
+// rates/blocks differ - the resampler FIFOs. Shown in the title bar.
+void MainWindow::updateLatencyReadout()
+{
+    if (voicemeeterActive() && graphEngine)
+    {
+        const double rate = juce::jmax(1.0, voicemeeter_->sampleRate());
+        const double graphMs = 1000.0 * graphEngine->getLatencySamples() / rate;
+        const double frameMs = 1000.0 * voicemeeter_->frameSize() / rate;
+        latencyText_ = "Voicemeeter: +" + juce::String(juce::roundToInt(graphMs + frameMs)) + " ms (plug-ins "
+                       + juce::String(juce::roundToInt(graphMs)) + " + frame " + juce::String(juce::roundToInt(frameMs)) + ")";
+        refreshTitle();
+        return;
+    }
+
+    auto* device = deviceManager.getCurrentAudioDevice();
+    if (device == nullptr || ! graphEngine)
+    {
+        latencyText_ = {};
+        refreshTitle();
+        return;
+    }
+
+    const auto cfg = deviceEngine.getEngineConfig();
+    const double deviceRate = juce::jmax(1.0, device->getCurrentSampleRate());
+    const double graphMs = 1000.0 * graphEngine->getLatencySamples() / juce::jmax(1.0, cfg.sampleRate);
+    const double deviceMs = 1000.0 * (device->getInputLatencyInSamples() + device->getOutputLatencyInSamples()
+                                      + device->getCurrentBufferSizeSamples()) / deviceRate;
+    const bool direct = std::abs(deviceRate - cfg.sampleRate) < 0.5 && device->getCurrentBufferSizeSamples() == cfg.blockSize;
+    const double fifoMs = direct ? 0.0 : 2000.0 * cfg.blockSize / juce::jmax(1.0, cfg.sampleRate);
+
+    latencyText_ = juce::String(juce::roundToInt(graphMs + deviceMs + fifoMs)) + " ms ("
+                   + "plug-ins " + juce::String(juce::roundToInt(graphMs)) + " + device " + juce::String(juce::roundToInt(deviceMs))
+                   + (direct ? "" : " + resampling " + juce::String(juce::roundToInt(fifoMs))) + ")";
+    refreshTitle();
+}
+
 void MainWindow::refreshTranslations()
 {
-    setName(host::i18n::tr("app.title"));
+    refreshTitle();
     if (trayIcon)
         trayIcon->setIconTooltip(host::i18n::tr("app.title"));
     if (consoleWindow)
@@ -692,6 +1039,10 @@ void MainWindow::openPluginSettings(host::graph::GraphEngine::NodeId id)
 
     if (auto* plugin = vstNode->plugin())
     {
+        // Opening a plug-in editor is where plug-ins most often crash: write the
+        // session first so nothing configured so far is lost.
+        saveLastSession();
+
         if (plugin->hasEditor())
         {
             // If an editor window for this node is already open, just bring it
@@ -720,7 +1071,9 @@ void MainWindow::openPluginSettings(host::graph::GraphEngine::NodeId id)
                 // the plugin node is removed from the graph while the editor
                 // is still open. This prevents use-after-free crashes when the
                 // node is deleted out from under the open editor.
-                auto* window = new host::gui::PluginEditorWindow(juce::String(vstNode->name()),
+                const auto formatTag = (vstNode->pluginInfo() && vstNode->pluginInfo()->format == host::plugin::PluginFormat::VST2)
+                                           ? juce::String(" (VST2)") : juce::String(" (VST3)");
+                auto* window = new host::gui::PluginEditorWindow(juce::String(vstNode->name()) + formatTag,
                                                                   std::move(editor),
                                                                   editorResizable,
                                                                   graphEngine,

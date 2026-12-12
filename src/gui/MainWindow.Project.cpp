@@ -6,6 +6,7 @@
 #include <optional>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <thread>
 
@@ -50,7 +51,10 @@ bool MainWindow::loadStartupGraph()
         fileToLoad = lastSessionFile;
 
     if (fileToLoad == juce::File())
+    {
+        sessionRestoreFinished_.store(true);
         return true; // baseline graph is running; nothing else to do
+    }
 
     const auto fileToLoadCopy = fileToLoad;
     const auto isPresetCopy = isPreset;
@@ -68,9 +72,12 @@ bool MainWindow::loadStartupGraph()
     sessionLoadThread_ = std::thread([this, fileToLoadCopy, isPresetCopy]()
     {
         const bool ok = loadProjectFromFile(fileToLoadCopy);
+        if (! ok)
+            sessionLoadFailed_.store(true); // unreadable file: never overwrite it
 
         juce::MessageManager::callAsync([this, ok, isPresetCopy, fileToLoadCopy]()
         {
+            sessionRestoreFinished_.store(true);
             if (! ok && isPresetCopy)
             {
                 juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
@@ -105,12 +112,69 @@ void MainWindow::saveLastSession()
     if (lastSessionFile.getFullPathName().isEmpty())
         return;
 
+    // Never overwrite a good session with a half-restored one.
+    if (! sessionRestoreFinished_.load() || sessionLoadFailed_.load())
+        return;
+
     auto parent = lastSessionFile.getParentDirectory();
     if (! parent.isDirectory())
         parent.createDirectory();
 
+    if (voicemeeterActive() && ! vmLanes_.empty())
+    {
+        // Voicemeeter mode: every strip has its own graph and session file.
+        for (auto& lane : vmLanes_)
+            saveSessionFile(lane->graph, lane->sessionFile, lane->lastSavedJson);
+        return;
+    }
+
+    saveSessionFile(primaryGraph_ != nullptr ? primaryGraph_ : graphEngine, lastSessionFile, lastSavedSessionJson_);
+}
+
+void MainWindow::saveSessionFile(const std::shared_ptr<host::graph::GraphEngine>& graph, const juce::File& file,
+                                 juce::String& lastSavedJson)
+{
+    if (graph == nullptr)
+        return;
+
     host::persist::Project project;
-    project.save(lastSessionFile, *graphEngine);
+    const auto json = project.serialise(*graph);
+    if (json == lastSavedJson)
+        return;
+
+    backupSessionFile(file);
+    if (file.replaceWithText(json))
+        lastSavedJson = json;
+}
+
+// Keeps copies of the previous session in session-backups/ (the file as it was
+// at startup, then at most one per minute per file; the newest 15 are kept).
+void MainWindow::backupSessionFile(const juce::File& file)
+{
+    if (! file.existsAsFile())
+        return;
+
+    const auto key = file.getFullPathName().toStdString();
+    const auto now = juce::Time::currentTimeMillis();
+    if (const auto it = backupTimes_.find(key); it != backupTimes_.end() && now - it->second < 60000)
+        return;
+
+    auto dir = file.getParentDirectory().getChildFile("session-backups");
+    dir.createDirectory();
+    const auto stem = file.getFileNameWithoutExtension();
+    const auto stamp = juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S");
+    if (! file.copyFileTo(dir.getChildFile(stem + "_" + stamp + ".json")))
+        return;
+    backupTimes_[key] = now;
+
+    auto backups = dir.findChildFiles(juce::File::findFiles, false, stem + "_*.json");
+    std::sort(backups.begin(), backups.end(), [](const juce::File& a, const juce::File& b)
+              { return a.getFileName() < b.getFileName(); });
+    while (backups.size() > 15)
+    {
+        backups.getFirst().deleteFile();
+        backups.remove(0);
+    }
 }
 
 void MainWindow::initialiseGraph()
@@ -128,10 +192,15 @@ void MainWindow::initialiseGraph()
     graphView.refreshGraph(false);
 }
 
-void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
+void MainWindow::rebuildGraphFromProject(const host::persist::Project& project,
+                                          std::shared_ptr<host::graph::GraphEngine> targetGraph)
 {
-    if (! graphEngine)
+    // Rebuild into the given graph (a Voicemeeter lane) or, by default, the one
+    // shown in the editor.
+    const auto graph = targetGraph != nullptr ? targetGraph : graphEngine;
+    if (! graph)
         return;
+    const bool targetIsShown = (graph == graphEngine);
 
     // Serialise rebuilds so a background startup load and a user-triggered
     // Open Project cannot interleave their clear/add/connect/prepare sequences
@@ -245,7 +314,11 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
             if (pluginFileExists)
             {
                 if (pluginScanner)
+                {
+                    setLoadingStatus(host::i18n::tr("status.loadingPlugin").replace("%1", juce::String(info.name)));
                     instance = pluginScanner->loader().load(info);
+                    setLoadingStatus({});
+                }
 
                 if (instance)
                     instance->queryRuntimeInfo(info);
@@ -257,7 +330,8 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
                 }
             }
 
-            if (! instance)
+            const bool instanceLoaded = (instance != nullptr);
+            if (! instanceLoaded)
             {
                 const auto descriptor = definition.name.isNotEmpty() ? definition.name : juce::String(info.id);
                 missingPlugins.add("• " + descriptor);
@@ -267,9 +341,15 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
             if (! info.id.empty() || ! info.name.empty() || ! info.path.empty())
                 storedInfo = info;
 
-            return std::make_unique<host::graph::nodes::VstFxNode>(std::move(instance),
-                                                                   definition.name.toStdString(),
-                                                                   storedInfo);
+            auto vstNode = std::make_unique<host::graph::nodes::VstFxNode>(std::move(instance),
+                                                                           definition.name.toStdString(),
+                                                                           storedInfo);
+            if (! instanceLoaded && definition.pluginState.getSize() > 0)
+            {
+                const auto* bytes = static_cast<const std::uint8_t*>(definition.pluginState.getData());
+                vstNode->setPreservedState(std::vector<std::uint8_t>(bytes, bytes + definition.pluginState.getSize()));
+            }
+            return vstNode;
         }
 
         return {};
@@ -305,8 +385,8 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
     // Now swap into the live graph in one quick pass: clear, add all prepared
     // nodes, connect, set IO, prepare. The graph is empty only for this short
     // window, not for the whole plugin-load phase.
-    graphEngine->clear();
-    graphEngine->setEngineFormat(engineConfig.sampleRate, engineConfig.blockSize);
+    graph->clear();
+    graph->setEngineFormat(engineConfig.sampleRate, engineConfig.blockSize);
 
     for (auto& prep : prepared)
     {
@@ -319,17 +399,17 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
         {
             try
             {
-                assignedId = graphEngine->addNodeWithId(nodeDef.id, std::move(node));
+                assignedId = graph->addNodeWithId(nodeDef.id, std::move(node));
             }
             catch (const std::exception& e)
             {
                 juce::Logger::writeToLog("Failed to reuse node id " + nodeDef.id.toString() + ": " + e.what());
-                assignedId = graphEngine->addNode(std::move(node));
+                assignedId = graph->addNode(std::move(node));
             }
         }
         else
         {
-            assignedId = graphEngine->addNode(std::move(node));
+            assignedId = graph->addNode(std::move(node));
         }
 
         if (! nodeDef.id.isNull())
@@ -348,7 +428,7 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
             {
                 try
                 {
-                    graphEngine->connect(fromIt->second, toIt->second);
+                    graph->connect(fromIt->second, toIt->second);
                 }
                 catch (const std::exception& e)
                 {
@@ -363,7 +443,7 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
         {
             try
             {
-                graphEngine->connect(orderedIds[i - 1], orderedIds[i]);
+                graph->connect(orderedIds[i - 1], orderedIds[i]);
             }
             catch (const std::exception& e)
             {
@@ -394,7 +474,7 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
     {
         try
         {
-            graphEngine->setIO(inputId, outputId);
+            graph->setIO(inputId, outputId);
         }
         catch (const std::exception& e)
         {
@@ -404,7 +484,7 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
 
     try
     {
-        graphEngine->prepare();
+        graph->prepare();
     }
     catch (const std::exception& e)
     {
@@ -412,20 +492,24 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project)
         juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
                                                host::i18n::tr("error.graphPrepare.title"),
                                                host::i18n::tr("error.graphPrepare.message").replace("%1", juce::String(e.what())));
-        initialiseGraph();
+        if (targetIsShown)
+            initialiseGraph();
         return;
     }
 
     // refreshGraph touches JUCE Components and must run on the message
     // thread. This rebuild may have been triggered from a background session
     // load, so defer when we are not on the message thread.
-    if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+    if (targetIsShown)
     {
-        graphView.refreshGraph(false);
-    }
-    else
-    {
-        juce::MessageManager::callAsync([this]() { graphView.refreshGraph(false); });
+        if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+        {
+            graphView.refreshGraph(false);
+        }
+        else
+        {
+            juce::MessageManager::callAsync([this]() { graphView.refreshGraph(false); });
+        }
     }
 
     if (missingPlugins.size() > 0)
@@ -449,7 +533,9 @@ void MainWindow::addPluginToGraph(const host::plugin::PluginInfo& info)
 
     try
     {
+        setLoadingStatus(host::i18n::tr("status.loadingPlugin").replace("%1", juce::String(pluginInfo.name)));
         instance = pluginScanner->loader().load(pluginInfo);
+        setLoadingStatus({});
 
         if (instance)
             instance->queryRuntimeInfo(pluginInfo);
@@ -502,11 +588,35 @@ void MainWindow::addPluginToGraph(const host::plugin::PluginInfo& info)
 
     auto connections = graphEngine->getConnections();
 
+    // Only nodes reachable from the input node form the signal chain. Stray
+    // nodes (not connected to the input) must never be wired into a new node.
+    std::unordered_set<std::string> reachable;
+    {
+        std::vector<host::graph::GraphEngine::NodeId> pending;
+        if (! inputId.isNull())
+        {
+            reachable.insert(inputId.toString().toStdString());
+            pending.push_back(inputId);
+        }
+        while (! pending.empty())
+        {
+            const auto current = pending.back();
+            pending.pop_back();
+            for (const auto& connection : connections)
+            {
+                if (connection.first == current && reachable.insert(connection.second.toString().toStdString()).second)
+                    pending.push_back(connection.second);
+            }
+        }
+    }
+
+
     if (! outputId.isNull())
     {
         for (const auto& connection : connections)
         {
             if (connection.second == outputId)
+                if (reachable.count(connection.first.toString().toStdString()) != 0)
                 nodesBeforeOutput.push_back(connection.first);
         }
     }
@@ -532,11 +642,11 @@ void MainWindow::addPluginToGraph(const host::plugin::PluginInfo& info)
             }
         }
 
-        if (! hasOutgoing)
+        if (! hasOutgoing && reachable.count(id.toString().toStdString()) != 0)
             tailNodes.push_back(id);
     }
 
-    if (! tailNodes.empty())
+    if (nodesBeforeOutput.empty() && ! tailNodes.empty())
     {
         // Chain after the tail nodes; do not touch the output edge yet.
         sourcesToConnect = tailNodes;
@@ -664,11 +774,35 @@ void MainWindow::addBuiltinNodeToGraph(const std::string& typeId)
     const auto outputId = graphEngine->getOutputNode();
 
     auto connections = graphEngine->getConnections();
+
+    // Only nodes reachable from the input node form the signal chain. Stray
+    // nodes (not connected to the input) must never be wired into a new node.
+    std::unordered_set<std::string> reachable;
+    {
+        std::vector<host::graph::GraphEngine::NodeId> pending;
+        if (! inputId.isNull())
+        {
+            reachable.insert(inputId.toString().toStdString());
+            pending.push_back(inputId);
+        }
+        while (! pending.empty())
+        {
+            const auto current = pending.back();
+            pending.pop_back();
+            for (const auto& connection : connections)
+            {
+                if (connection.first == current && reachable.insert(connection.second.toString().toStdString()).second)
+                    pending.push_back(connection.second);
+            }
+        }
+    }
+
     std::vector<host::graph::GraphEngine::NodeId> nodesBeforeOutput;
     for (const auto& connection : connections)
     {
         if (connection.second == outputId && ! outputId.isNull())
-            nodesBeforeOutput.push_back(connection.first);
+            if (reachable.count(connection.first.toString().toStdString()) != 0)
+                nodesBeforeOutput.push_back(connection.first);
     }
 
     // Prefer chaining after tail nodes (no outgoing edge) so a half-wired
@@ -695,11 +829,11 @@ void MainWindow::addBuiltinNodeToGraph(const std::string& typeId)
             }
         }
 
-        if (! hasOutgoing)
+        if (! hasOutgoing && reachable.count(id.toString().toStdString()) != 0)
             tailNodes.push_back(id);
     }
 
-    if (! tailNodes.empty())
+    if (nodesBeforeOutput.empty() && ! tailNodes.empty())
     {
         sourcesToConnect = tailNodes;
     }
