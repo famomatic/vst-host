@@ -3,7 +3,10 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <atomic>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -11,6 +14,15 @@
 
 namespace host::plugin
 {
+    // Latency/stability trade-offs for hosted plug-ins, set from config.json.
+    // asyncBlocks: 0 = process on the audio thread (lowest latency); N > 0 =
+    // process on a worker thread behind N host blocks of FIFO (tolerates plug-ins
+    // with bursty CPU use, adds N blocks of latency).
+    // maxSampleRate: 0 = run plug-ins at the host rate; otherwise plug-ins run at
+    // most at this rate and the host resamples around them.
+    inline std::atomic<int> gPluginAsyncBlocks { 0 };
+    inline std::atomic<double> gPluginMaxSampleRate { 0.0 };
+
     enum class PluginFormat
     {
         VST3,
@@ -67,7 +79,17 @@ namespace host::plugin
         juce::KnownPluginList& knownList() { return knownPluginList; }
 
     private:
+        // Reading a plugin's description loads the module and instantiates it
+        // (about 11 s for Clear), so results are cached per plugin file, both
+        // in memory and on disk, and only recomputed when the file changes.
+        [[nodiscard]] static juce::File descriptionCacheFile();
+        [[nodiscard]] juce::String descriptionKey(const PluginInfo& info) const;
+        void loadDescriptionCache();
+        void saveDescriptionCacheLocked() const;
+
         juce::AudioPluginFormatManager formatManager_;
         juce::KnownPluginList knownPluginList;
+        mutable std::mutex descriptionMutex_;
+        std::map<juce::String, juce::PluginDescription> descriptionCache_;
     };
 } // namespace host::plugin

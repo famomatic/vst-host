@@ -1,0 +1,53 @@
+diff --git a/modules/juce_audio_processors/format_types/juce_VSTPluginFormat.cpp b/modules/juce_audio_processors/format_types/juce_VSTPluginFormat.cpp
+index 3c400a329b..baab9c6df0 100644
+--- a/modules/juce_audio_processors/format_types/juce_VSTPluginFormat.cpp
++++ b/modules/juce_audio_processors/format_types/juce_VSTPluginFormat.cpp
+@@ -2100,14 +2100,47 @@ private:
+         return 0;
+     }
+ 
++    // Writes into a buffer owned by the plug-in. Some plug-ins hand over a bad
++    // pointer (null or non-writable); on Windows the copy is SEH-guarded so a
++    // misbehaving plug-in can't take the whole host down.
++   #if JUCE_WINDOWS && JUCE_MSVC
++    static bool safeCopyToPluginBuffer (char* dest, const char* src, size_t numBytes) noexcept
++    {
++        __try
++        {
++            for (size_t i = 0; i < numBytes; ++i)
++                dest[i] = src[i];
++            return true;
++        }
++        __except (EXCEPTION_EXECUTE_HANDLER)
++        {
++            return false;
++        }
++    }
++   #else
++    static bool safeCopyToPluginBuffer (char* dest, const char* src, size_t numBytes) noexcept
++    {
++        std::memcpy (dest, src, numBytes);
++        return true;
++    }
++   #endif
++
+     static pointer_sized_int getHostName (char* name)
+     {
++        if (name == nullptr)
++            return 0;
++
+         String hostName (JUCE_VST_FALLBACK_HOST_NAME);
+ 
+         if (auto* app = JUCEApplicationBase::getInstance())
+             hostName = app->getApplicationName();
+ 
+-        hostName.copyToUTF8 (name, (size_t) jmin (Vst2::kVstMaxVendorStrLen, Vst2::kVstMaxProductStrLen) - 1);
++        char text[64] = {};
++        hostName.copyToUTF8 (text, (size_t) jmin (Vst2::kVstMaxVendorStrLen, Vst2::kVstMaxProductStrLen) - 1);
++        if (! safeCopyToPluginBuffer (name, text, std::strlen (text) + 1))
++        {
++            return 0;
++        }
+         return 1;
+     }
+ 

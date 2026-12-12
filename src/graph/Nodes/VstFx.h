@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace host::graph::nodes
 {
@@ -31,6 +32,11 @@ namespace host::graph::nodes
 
         [[nodiscard]] host::plugin::PluginInstance* plugin() const noexcept { return instance_.get(); }
         void setPluginInfo(host::plugin::PluginInfo info);
+
+        // State blob read from a saved project for a plug-in that failed to
+        // load. Kept so saving the session again does not erase its settings.
+        void setPreservedState(std::vector<std::uint8_t> state) { preservedState_ = std::move(state); }
+        [[nodiscard]] const std::vector<std::uint8_t>& preservedState() const noexcept { return preservedState_; }
         [[nodiscard]] const std::optional<host::plugin::PluginInfo>& pluginInfo() const noexcept { return pluginInfo_; }
 
     private:
@@ -40,5 +46,6 @@ namespace host::graph::nodes
         int preparedBlockSize_ { 0 };
         double preparedSampleRate_ { 0.0 };
         std::optional<host::plugin::PluginInfo> pluginInfo_;
+        std::vector<std::uint8_t> preservedState_;
     };
 }
