@@ -3,6 +3,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace host::audio
@@ -17,6 +18,10 @@ namespace host::audio
         std::vector<float*> engineWritePointers;
         std::vector<const float*> engineReadPointers;
         int engineBlockSize { 1 };
+        // Device and engine run at the same rate and block size: audio can go
+        // straight through the graph without the resampler FIFOs, which would
+        // otherwise hold back about one block on the input and one on the output.
+        bool directPath { false };
     };
 
     namespace
@@ -38,6 +43,49 @@ namespace host::audio
         deviceInfo.inputChannels = 2;
         deviceInfo.outputChannels = 2;
         rebuildProcessingState(engineConfig, deviceInfo);
+    }
+
+    DeviceEngine::~DeviceEngine() { stopRecording(); }
+
+    void DeviceEngine::startRecording(double sampleRate)
+    {
+        stopRecording();
+        if (juce::SystemStats::getEnvironmentVariable("VSTHOST_RECORD", "0") != "1")
+            return;
+
+        const auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("VSTHost");
+        dir.createDirectory();
+        const auto stamp = juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S");
+        recThread_ = std::make_unique<juce::TimeSliceThread>("VSTHostRecorder");
+        recThread_->startThread();
+
+        juce::WavAudioFormat wav;
+        const auto make = [&](const juce::String& name) -> std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter>
+        {
+            const auto file = dir.getChildFile(name + "_" + stamp + ".wav");
+            std::unique_ptr<juce::FileOutputStream> os(file.createOutputStream());
+            if (os == nullptr)
+                return {};
+            std::unique_ptr<juce::AudioFormatWriter> w(wav.createWriterFor(os.get(), sampleRate, 2, 24, {}, 0));
+            if (w == nullptr)
+                return {};
+            os.release();
+            juce::Logger::writeToLog("[DeviceEngine] recording " + file.getFullPathName());
+            return std::make_unique<juce::AudioFormatWriter::ThreadedWriter>(w.release(), *recThread_, 1 << 18);
+        };
+        recIn_ = make("rec_input");
+        recOut_ = make("rec_output");
+        recInPtr_.store(recIn_.get());
+        recOutPtr_.store(recOut_.get());
+    }
+
+    void DeviceEngine::stopRecording()
+    {
+        recInPtr_.store(nullptr);
+        recOutPtr_.store(nullptr);
+        recIn_.reset();
+        recOut_.reset();
+        recThread_.reset();
     }
 
     void DeviceEngine::setGraph(std::shared_ptr<host::graph::GraphEngine> newGraph)
@@ -119,6 +167,13 @@ namespace host::audio
         juce::ignoreUnused(context);
         clearOutputs(outputChannelData, numOutputChannels, numSamples);
 
+        if (auto* w = recInPtr_.load(); w != nullptr && inputChannelData != nullptr && numInputChannels >= 1)
+        {
+            const float* ch[2] = { inputChannelData[0], numInputChannels > 1 ? inputChannelData[1] : inputChannelData[0] };
+            if (ch[0] != nullptr && ch[1] != nullptr)
+                w->write(ch, numSamples);
+        }
+
         // ASIO/WASAPI may supply a high-resolution host timestamp; forward it
         // so time-aware plugins (delays, sync) can lock to the hardware clock.
         const std::uint64_t* hostTimeNs = (context.hostTimeNs != nullptr) ? context.hostTimeNs : nullptr;
@@ -128,6 +183,42 @@ namespace host::audio
             return;
 
         const int channels = state->engineBuffer.getNumChannels();
+
+        const auto writeOutputRecording = [&]
+        {
+            if (auto* w = recOutPtr_.load(); w != nullptr && outputChannelData != nullptr && numOutputChannels >= 2
+                && outputChannelData[0] != nullptr && outputChannelData[1] != nullptr)
+            {
+                const float* ch[2] = { outputChannelData[0], outputChannelData[1] };
+                w->write(ch, numSamples);
+            }
+        };
+
+        // Direct path: no sample-rate conversion needed and the callback has
+        // exactly one engine block, so process it in place (no FIFO delay).
+        if (state->directPath && numSamples == state->engineBlockSize)
+        {
+            for (int ch = 0; ch < channels; ++ch)
+            {
+                auto* dest = state->engineBuffer.getWritePointer(ch);
+                const float* source = (inputChannelData != nullptr && ch < numInputChannels) ? inputChannelData[ch] : nullptr;
+                if (source != nullptr)
+                    juce::FloatVectorOperations::copy(dest, source, numSamples);
+                else
+                    juce::FloatVectorOperations::clear(dest, numSamples);
+            }
+
+            auto directGraph = graphEngine.load();
+            if (directGraph && directGraph->process(state->engineBuffer, hostTimeNs) > 0)
+            {
+                for (int ch = 0; ch < numOutputChannels && ch < channels; ++ch)
+                    if (outputChannelData != nullptr && outputChannelData[ch] != nullptr)
+                        juce::FloatVectorOperations::copy(outputChannelData[ch], state->engineBuffer.getReadPointer(ch), numSamples);
+            }
+
+            writeOutputRecording();
+            return;
+        }
 
         for (int ch = 0; ch < channels; ++ch)
         {
@@ -182,6 +273,8 @@ namespace host::audio
                     juce::FloatVectorOperations::clear(outputChannelData[ch] + produced, numSamples - produced);
             }
         }
+
+        writeOutputRecording();
     }
 
     void DeviceEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
@@ -195,6 +288,7 @@ namespace host::audio
         info.inputChannels = device->getActiveInputChannels().countNumberOfSetBits();
         info.outputChannels = device->getActiveOutputChannels().countNumberOfSetBits();
         setDeviceInfo(info);
+        startRecording(info.sampleRate);
 
         // The device (re)start is the safe moment to prepare the graph: it
         // happens on the device thread before audio runs, and is not racing
@@ -209,6 +303,7 @@ namespace host::audio
 
     void DeviceEngine::audioDeviceStopped()
     {
+        stopRecording();
         EngineConfig cfg;
         DeviceInfo info;
         {
@@ -230,6 +325,7 @@ namespace host::audio
         const int deviceBlockSize = std::max(1, info.blockSize);
 
         state->engineBlockSize = engineBlockSize;
+        state->directPath = std::abs(info.sampleRate - cfg.sampleRate) < 0.5 && deviceBlockSize == engineBlockSize;
         state->engineBuffer.setSize(numChannels, engineBlockSize, false, false, true);
 
         state->inputPointerScratch.resize(static_cast<size_t>(numChannels));

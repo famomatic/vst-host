@@ -17,6 +17,18 @@ namespace host::persist
         // runtime inserts delay lines so parallel paths stay sample-aligned
         // with the longest-latency chain.
         bool pdcEnabled { true };
+        // Hosted-plug-in latency options (see host::plugin::gPluginAsyncBlocks).
+        // 0 = lowest latency: plug-ins run on the audio thread at the host rate.
+        int pluginAsyncBlocks { 0 };
+        // 0 = run plug-ins at the host rate; e.g. 48000 caps them and resamples.
+        double pluginMaxSampleRate { 0.0 };
+        // Voicemeeter callback mode: the host runs as an input insert inside
+        // Voicemeeter instead of opening an audio device (no virtual cable).
+        bool voicemeeterEnabled { false };
+        int voicemeeterStrip { 0 }; // 0-based hardware input strip that gets processed (the "primary" one)
+        // Bit i set = hardware strip i is processed too, by its own graph (plug-ins
+        // are stateful, so every strip needs its own instances).
+        int voicemeeterExtraStrips { 0 };
     };
 
     class Config

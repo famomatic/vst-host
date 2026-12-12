@@ -1,8 +1,10 @@
 #pragma once
 
 #include <juce_audio_devices/juce_audio_devices.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <memory>
 #include <vector>
@@ -34,7 +36,7 @@ namespace host::audio
     {
     public:
         DeviceEngine();
-        ~DeviceEngine() override = default;
+        ~DeviceEngine() override;
 
         void setGraph(std::shared_ptr<host::graph::GraphEngine> graphEngine);
 
@@ -62,11 +64,20 @@ namespace host::audio
         void rebuildProcessingState(const EngineConfig& cfg, const DeviceInfo& info);
         void clearOutputs(float* const* outputChannelData, int numOutputChannels, int numSamples);
 
+        // Optional wav capture of the device input and the final output,
+        // enabled with the VSTHOST_RECORD=1 environment variable.
+        void startRecording(double sampleRate);
+        void stopRecording();
+
         std::atomic<std::shared_ptr<host::graph::GraphEngine>> graphEngine;
         mutable std::mutex configMutex_;
         EngineConfig engineConfig;
         DeviceInfo deviceInfo;
 
         std::atomic<std::shared_ptr<ProcessingState>> processingState_;
+
+        std::unique_ptr<juce::TimeSliceThread> recThread_;
+        std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> recIn_, recOut_;
+        std::atomic<juce::AudioFormatWriter::ThreadedWriter*> recInPtr_ { nullptr }, recOutPtr_ { nullptr };
     };
 }

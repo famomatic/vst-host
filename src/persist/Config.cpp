@@ -34,6 +34,18 @@ namespace host::persist
             if (auto pdcVar = object->getProperty("pdcEnabled"); ! pdcVar.isVoid())
                 engineSettings.pdcEnabled = static_cast<bool>(pdcVar);
 
+            if (auto v = object->getProperty("pluginAsyncBlocks"); ! v.isVoid())
+                engineSettings.pluginAsyncBlocks = static_cast<int>(v);
+            if (auto v = object->getProperty("pluginMaxSampleRate"); ! v.isVoid())
+                engineSettings.pluginMaxSampleRate = static_cast<double>(v);
+
+            if (auto v = object->getProperty("voicemeeterEnabled"); ! v.isVoid())
+                engineSettings.voicemeeterEnabled = static_cast<bool>(v);
+            if (auto v = object->getProperty("voicemeeterStrip"); ! v.isVoid())
+                engineSettings.voicemeeterStrip = static_cast<int>(v);
+            if (auto v = object->getProperty("voicemeeterExtraStrips"); ! v.isVoid())
+                engineSettings.voicemeeterExtraStrips = static_cast<int>(v);
+
             pluginDirectories.clear();
             if (auto* arr = object->getProperty("pluginDirectories").getArray())
             {
@@ -63,6 +75,11 @@ namespace host::persist
         obj->setProperty("blockSize", engineSettings.blockSize);
         obj->setProperty("resamplerQuality", engineSettings.resamplerQuality);
         obj->setProperty("pdcEnabled", engineSettings.pdcEnabled);
+        obj->setProperty("voicemeeterEnabled", engineSettings.voicemeeterEnabled);
+        obj->setProperty("voicemeeterStrip", engineSettings.voicemeeterStrip);
+        obj->setProperty("voicemeeterExtraStrips", engineSettings.voicemeeterExtraStrips);
+        obj->setProperty("pluginAsyncBlocks", engineSettings.pluginAsyncBlocks);
+        obj->setProperty("pluginMaxSampleRate", engineSettings.pluginMaxSampleRate);
 
         juce::Array<juce::var> directories;
         for (auto& dir : pluginDirectories)
