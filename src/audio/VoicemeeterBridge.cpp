@@ -178,7 +178,9 @@ void VoicemeeterBridge::stop()
 {
     ready_.store(false);
     running_.store(false);
-    api_.reset(); // stops, unregisters, logs out and unloads the DLL
+    api_.reset(); // stops, unregisters, logs out and unloads the DLL (no more callbacks)
+    for (auto& lane : lanes_)
+        stopWorker(*lane);
 }
 
 std::vector<float> VoicemeeterBridge::takeChannelPeaks()
@@ -199,14 +201,130 @@ VoicemeeterBridge::Stats VoicemeeterBridge::takeStats(size_t laneIndex) noexcept
     result.passedThrough = lane.passedThrough.exchange(0);
     result.peakIn = lane.peakIn.exchange(0.0f);
     result.peakOut = lane.peakOut.exchange(0.0f);
+    const auto sum = lane.sumUs.exchange(0);
+    result.avgUs = result.processed > 0 ? static_cast<double>(sum) / result.processed : 0.0;
+    result.maxUs = lane.maxUs.exchange(0);
+    result.overBudget = lane.overBudget.exchange(0);
+    result.underruns = lane.underruns.exchange(0);
     return result;
 }
 
 void VoicemeeterBridge::setReady(double sampleRate, int frameSize) noexcept
 {
+    ready_.store(false);
+    if (bufferFrames_ > 0)
+        for (auto& lane : lanes_)
+            startWorker(*lane, frameSize, sampleRate);
+
     readyRate_.store(sampleRate);
     readyFrame_.store(frameSize);
     ready_.store(true);
+}
+
+void VoicemeeterBridge::stopWorker(LaneState& lane)
+{
+    if (lane.worker != nullptr)
+    {
+        lane.worker->signalThreadShouldExit();
+        lane.wake.signal();
+        lane.worker->stopThread(2000);
+        lane.worker.reset();
+    }
+}
+
+void VoicemeeterBridge::startWorker(LaneState& lane, int frames, double rate)
+{
+    stopWorker(lane);
+
+    const int capacity = bufferFrames_ + 4;
+    lane.slotFrames = frames;
+    const auto slotFloats = static_cast<size_t>(frames) * 2;
+    lane.inSlots.assign(slotFloats * static_cast<size_t>(capacity), 0.0f);
+    lane.outSlots.assign(slotFloats * static_cast<size_t>(capacity), 0.0f);
+    lane.inFifo.setTotalSize(capacity);
+    lane.outFifo.setTotalSize(capacity);
+    lane.inFifo.reset();
+    lane.outFifo.reset();
+
+    // Pre-fill the output with silence: this is the buffering (latency) that lets
+    // the worker run a few frames behind the callback.
+    int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
+    lane.outFifo.prepareToWrite(bufferFrames_, s1, n1, s2, n2);
+    lane.outFifo.finishedWrite(n1 + n2);
+
+    struct LaneThread final : juce::Thread
+    {
+        LaneThread(VoicemeeterBridge& o, LaneState& l, double r) : juce::Thread("VoicemeeterLane"), owner(o), lane(l), rate(r) {}
+        void run() override { owner.workerLoop(lane, rate); }
+        VoicemeeterBridge& owner;
+        LaneState& lane;
+        double rate;
+    };
+    lane.worker = std::make_unique<LaneThread>(*this, lane, rate);
+    lane.worker->startThread(juce::Thread::Priority::highest);
+}
+
+void VoicemeeterBridge::processFrame(LaneState& lane, const float* inL, const float* inR, float* outL, float* outR,
+                                     int frames, double rate)
+{
+    const float* in[2] = { inL, inR };
+    float* out[2] = { outL, outR };
+    const juce::AudioIODeviceCallbackContext context {};
+
+    const auto t0 = juce::Time::getHighResolutionTicks();
+    lane.lane.engine->audioDeviceIOCallbackWithContext(in, 2, out, 2, frames, context);
+    const auto us = static_cast<unsigned>(juce::Time::highResolutionTicksToSeconds(
+                        juce::Time::getHighResolutionTicks() - t0) * 1.0e6);
+    lane.sumUs.fetch_add(us, std::memory_order_relaxed);
+    if (us > lane.maxUs.load(std::memory_order_relaxed))
+        lane.maxUs.store(us, std::memory_order_relaxed);
+    if (static_cast<double>(us) > 1.0e6 * frames / std::max(1.0, rate))
+        lane.overBudget.fetch_add(1, std::memory_order_relaxed);
+
+    float pin = 0.0f, pout = 0.0f;
+    for (int i = 0; i < frames; ++i)
+    {
+        pin = std::max({ pin, std::abs(inL[i]), std::abs(inR[i]) });
+        pout = std::max({ pout, std::abs(outL[i]), std::abs(outR[i]) });
+    }
+    if (pin > lane.peakIn.load(std::memory_order_relaxed)) lane.peakIn.store(pin, std::memory_order_relaxed);
+    if (pout > lane.peakOut.load(std::memory_order_relaxed)) lane.peakOut.store(pout, std::memory_order_relaxed);
+    lane.processed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void VoicemeeterBridge::workerLoop(LaneState& lane, double rate)
+{
+    const int frames = lane.slotFrames;
+    const size_t slotFloats = static_cast<size_t>(frames) * 2;
+    std::vector<float> out(slotFloats, 0.0f);
+
+    while (! juce::Thread::currentThreadShouldExit())
+    {
+        int i1 = 0, in1 = 0, i2 = 0, in2 = 0;
+        lane.inFifo.prepareToRead(1, i1, in1, i2, in2);
+        if (in1 == 0)
+        {
+            lane.wake.wait(20);
+            continue;
+        }
+
+        const float* inL = lane.inSlots.data() + static_cast<size_t>(i1) * slotFloats;
+        processFrame(lane, inL, inL + frames, out.data(), out.data() + frames, frames, rate);
+        lane.inFifo.finishedRead(1);
+
+        // The callback drains one output frame per frame it pushes; wait for room.
+        int o1 = 0, on1 = 0, o2 = 0, on2 = 0;
+        lane.outFifo.prepareToWrite(1, o1, on1, o2, on2);
+        while (on1 == 0 && ! juce::Thread::currentThreadShouldExit())
+        {
+            juce::Thread::sleep(1);
+            lane.outFifo.prepareToWrite(1, o1, on1, o2, on2);
+        }
+        if (on1 == 0)
+            break;
+        std::memcpy(lane.outSlots.data() + static_cast<size_t>(o1) * slotFloats, out.data(), slotFloats * sizeof(float));
+        lane.outFifo.finishedWrite(1);
+    }
 }
 
 long __stdcall VoicemeeterBridge::callbackThunk(void* user, long command, void* data, long extra)
@@ -295,25 +413,47 @@ long VoicemeeterBridge::handleCallback(long command, void* data)
                     continue;
                 }
 
+                if (bufferFrames_ > 0 && laneState->worker != nullptr && laneState->slotFrames == frames)
+                {
+                    // Buffered mode: only copy audio in and out; the lane's worker
+                    // thread does the processing a few frames behind.
+                    const size_t slotFloats = static_cast<size_t>(frames) * 2;
+                    int w1 = 0, wn1 = 0, w2 = 0, wn2 = 0;
+                    laneState->inFifo.prepareToWrite(1, w1, wn1, w2, wn2);
+                    if (wn1 > 0)
+                    {
+                        float* slot = laneState->inSlots.data() + static_cast<size_t>(w1) * slotFloats;
+                        std::memcpy(slot, buffer->audiobuffer_r[left], static_cast<size_t>(frames) * sizeof(float));
+                        std::memcpy(slot + frames, buffer->audiobuffer_r[right], static_cast<size_t>(frames) * sizeof(float));
+                        laneState->inFifo.finishedWrite(1);
+                        laneState->wake.signal();
+                    }
+
+                    int r1 = 0, rn1 = 0, r2 = 0, rn2 = 0;
+                    laneState->outFifo.prepareToRead(1, r1, rn1, r2, rn2);
+                    if (rn1 > 0)
+                    {
+                        const float* slot = laneState->outSlots.data() + static_cast<size_t>(r1) * slotFloats;
+                        std::memcpy(buffer->audiobuffer_w[left], slot, static_cast<size_t>(frames) * sizeof(float));
+                        std::memcpy(buffer->audiobuffer_w[right], slot + frames, static_cast<size_t>(frames) * sizeof(float));
+                        laneState->outFifo.finishedRead(1);
+                    }
+                    else
+                    {
+                        // The worker is late: silence for this frame (only this strip glitches).
+                        std::memset(buffer->audiobuffer_w[left], 0, static_cast<size_t>(frames) * sizeof(float));
+                        std::memset(buffer->audiobuffer_w[right], 0, static_cast<size_t>(frames) * sizeof(float));
+                        laneState->underruns.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    continue;
+                }
+
                 float* inL = laneState->scratch.data();
                 float* inR = laneState->scratch.data() + kMaxFrame;
                 std::memcpy(inL, buffer->audiobuffer_r[left], static_cast<size_t>(frames) * sizeof(float));
                 std::memcpy(inR, buffer->audiobuffer_r[right], static_cast<size_t>(frames) * sizeof(float));
 
-                const float* in[2] = { inL, inR };
-                float* out[2] = { buffer->audiobuffer_w[left], buffer->audiobuffer_w[right] };
-                const juce::AudioIODeviceCallbackContext context {};
-                laneState->lane.engine->audioDeviceIOCallbackWithContext(in, 2, out, 2, frames, context);
-
-                float pin = 0.0f, pout = 0.0f;
-                for (int i = 0; i < frames; ++i)
-                {
-                    pin = std::max({ pin, std::abs(inL[i]), std::abs(inR[i]) });
-                    pout = std::max({ pout, std::abs(out[0][i]), std::abs(out[1][i]) });
-                }
-                if (pin > laneState->peakIn.load(std::memory_order_relaxed)) laneState->peakIn.store(pin, std::memory_order_relaxed);
-                if (pout > laneState->peakOut.load(std::memory_order_relaxed)) laneState->peakOut.store(pout, std::memory_order_relaxed);
-                laneState->processed.fetch_add(1, std::memory_order_relaxed);
+                processFrame(*laneState, inL, inR, buffer->audiobuffer_w[left], buffer->audiobuffer_w[right], frames, readyRate_.load());
             }
             return 0;
         }

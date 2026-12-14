@@ -117,6 +117,7 @@ int main(int argc, char** argv)
     for (auto& lane : lanes)
         bridgeLanes.push_back({ lane->strip, lane->engine.get() });
 
+    bridge.setBufferFrames(juce::SystemStats::getEnvironmentVariable("PROBE_BUFFER", "0").getIntValue());
     const auto error = bridge.start(bridgeLanes);
     if (error.isNotEmpty())
     {
@@ -133,7 +134,7 @@ int main(int argc, char** argv)
         {
             const auto stats = bridge.takeStats(i);
             std::cout << "  | strip " << lanes[i]->strip << " (gain " << lanes[i]->gain << "): processed " << stats.processed
-                      << " passed " << stats.passedThrough << " peak " << stats.peakIn << " -> " << stats.peakOut;
+                      << " passed " << stats.passedThrough << " underrun " << stats.underruns << " peak " << stats.peakIn << " -> " << stats.peakOut;
         }
         std::cout << "\n" << std::flush;
     }

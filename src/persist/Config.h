@@ -29,6 +29,11 @@ namespace host::persist
         // Bit i set = hardware strip i is processed too, by its own graph (plug-ins
         // are stateful, so every strip needs its own instances).
         int voicemeeterExtraStrips { 0 };
+        // Frames of buffering between Voicemeeter's audio thread and the plug-in
+        // chain. 0 = process inside Voicemeeter's thread (a chain slower than one
+        // frame makes Voicemeeter itself stutter); N = process on a worker thread
+        // N frames behind.
+        int voicemeeterBufferFrames { 3 };
     };
 
     class Config

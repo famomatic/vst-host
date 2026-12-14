@@ -336,6 +336,58 @@ void editorProbe(host::plugin::PluginLoader& loader, const host::plugin::PluginI
     win.clearContentComponent();
 }
 
+// Feeds a clearly stereo signal (different tones left/right) through the plugin
+// and reports whether the output is still stereo. A saved plugin state can be
+// applied first (PROBE_STATE_B64 = base64 of the state blob).
+void stereoProbe(host::plugin::PluginLoader& loader, const host::plugin::PluginInfo& info)
+{
+    juce::PluginDescription desc;
+    loader.describePlugin(info, desc);
+    juce::String err;
+    std::unique_ptr<juce::AudioPluginInstance> p(loader.formatManager().createPluginInstance(desc, 48000.0, 480, err));
+    if (! p) { std::cout << "load failed: " << err << "\n"; return; }
+
+    const auto b64 = juce::SystemStats::getEnvironmentVariable("PROBE_STATE_B64", {});
+    if (b64.isNotEmpty())
+    {
+        juce::MemoryBlock state;
+        state.fromBase64Encoding(b64);
+        p->setStateInformation(state.getData(), (int) state.getSize());
+        std::cout << "applied saved state (" << state.getSize() << " bytes)\n";
+    }
+    for (auto* prm : p->getParameters())
+        if (prm->getName(64).containsIgnoreCase("mono") || prm->getName(64).containsIgnoreCase("stereo"))
+            std::cout << "param '" << prm->getName(64) << "' = " << prm->getText(prm->getValue(), 16) << "\n";
+
+    p->setRateAndBufferSizeDetails(48000.0, 480);
+    p->prepareToPlay(48000.0, 480);
+
+    const int total = 48000 * 4;
+    Buf in(2, total);
+    for (int i = 0; i < total; ++i)
+    {
+        in.setSample(0, i, 0.3f * (float) std::sin(2 * juce::MathConstants<double>::pi * 220.0 * i / 48000.0));
+        in.setSample(1, i, 0.3f * (float) std::sin(2 * juce::MathConstants<double>::pi * 330.0 * i / 48000.0));
+    }
+    Buf out(2, total); out.clear();
+    Buf work(2, 480); juce::MidiBuffer midi;
+    for (int pos = 0; pos + 480 <= total; pos += 480)
+    {
+        for (int c = 0; c < 2; ++c) work.copyFrom(c, 0, in, c, pos, 480);
+        p->processBlock(work, midi);
+        for (int c = 0; c < 2; ++c) out.copyFrom(c, pos, work, c, 0, 480);
+    }
+    double ll = 0, rr = 0, lr = 0, dd = 0;
+    for (int i = total / 2; i < total; ++i)
+    {
+        const double l = out.getSample(0, i), r = out.getSample(1, i);
+        ll += l * l; rr += r * r; lr += l * r; dd += (l - r) * (l - r);
+    }
+    std::cout << "output rms L " << std::sqrt(ll / (total / 2)) << "  R " << std::sqrt(rr / (total / 2))
+              << "  L/R correlation " << lr / std::sqrt(ll * rr + 1e-30)
+              << "  RMS(L-R) " << std::sqrt(dd / (total / 2)) << "  => " << (dd / (total / 2) < 1e-8 ? "MONO (L == R)" : "stereo") << "\n";
+}
+
 // Independent LightHost-style reference: raw JUCE AudioPluginInstance, no host
 // wrapper at all. Returns the processed signal (same length as input).
 Buf runRaw(host::plugin::PluginLoader& loader, const host::plugin::PluginInfo& info,
@@ -391,6 +443,11 @@ int main(int argc, char** argv)
     if (juce::SystemStats::getEnvironmentVariable("PROBE_MODE", "") == "stems")
     {
         stemExperiment(loader, info, makeSignal(48000.0, 8.0, wav), 48000.0);
+        return 0;
+    }
+    if (juce::SystemStats::getEnvironmentVariable("PROBE_MODE", "") == "stereo")
+    {
+        stereoProbe(loader, info);
         return 0;
     }
     if (juce::SystemStats::getEnvironmentVariable("PROBE_MODE", "") == "editor")

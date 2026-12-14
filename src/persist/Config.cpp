@@ -45,6 +45,8 @@ namespace host::persist
                 engineSettings.voicemeeterStrip = static_cast<int>(v);
             if (auto v = object->getProperty("voicemeeterExtraStrips"); ! v.isVoid())
                 engineSettings.voicemeeterExtraStrips = static_cast<int>(v);
+            if (auto v = object->getProperty("voicemeeterBufferFrames"); ! v.isVoid())
+                engineSettings.voicemeeterBufferFrames = static_cast<int>(v);
 
             pluginDirectories.clear();
             if (auto* arr = object->getProperty("pluginDirectories").getArray())
@@ -78,6 +80,7 @@ namespace host::persist
         obj->setProperty("voicemeeterEnabled", engineSettings.voicemeeterEnabled);
         obj->setProperty("voicemeeterStrip", engineSettings.voicemeeterStrip);
         obj->setProperty("voicemeeterExtraStrips", engineSettings.voicemeeterExtraStrips);
+        obj->setProperty("voicemeeterBufferFrames", engineSettings.voicemeeterBufferFrames);
         obj->setProperty("pluginAsyncBlocks", engineSettings.pluginAsyncBlocks);
         obj->setProperty("pluginMaxSampleRate", engineSettings.pluginMaxSampleRate);
 

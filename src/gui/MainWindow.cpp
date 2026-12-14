@@ -722,6 +722,7 @@ void MainWindow::setVoicemeeterMode(bool enable)
         }
 
         voicemeeter_ = std::make_unique<host::audio::VoicemeeterBridge>();
+        voicemeeter_->setBufferFrames(settings.voicemeeterBufferFrames);
         voicemeeter_->onFormat = [this](double rate, int frame) { applyVoicemeeterFormat(rate, frame); };
 
         std::vector<host::audio::VoicemeeterBridge::Lane> bridgeLanes;
@@ -815,8 +816,27 @@ void MainWindow::updateLatencyReadout()
         const double rate = juce::jmax(1.0, voicemeeter_->sampleRate());
         const double graphMs = 1000.0 * graphEngine->getLatencySamples() / rate;
         const double frameMs = 1000.0 * voicemeeter_->frameSize() / rate;
-        latencyText_ = "Voicemeeter: +" + juce::String(juce::roundToInt(graphMs + frameMs)) + " ms (plug-ins "
-                       + juce::String(juce::roundToInt(graphMs)) + " + frame " + juce::String(juce::roundToInt(frameMs)) + ")";
+        // Processing time per callback vs. the frame time. Going over the frame
+        // time makes Voicemeeter itself stutter, since the callback runs on its
+        // audio thread.
+        double avgMs = 0.0, maxMs = 0.0;
+        unsigned over = 0, glitches = 0;
+        for (size_t i = 0; i < voicemeeter_->numLanes(); ++i)
+        {
+            const auto stats = voicemeeter_->takeStats(i);
+            avgMs += stats.avgUs / 1000.0;
+            maxMs = juce::jmax(maxMs, stats.maxUs / 1000.0);
+            over += stats.overBudget;
+            glitches += stats.underruns;
+        }
+        const double bufferMs = frameMs * voicemeeter_->bufferFrames();
+        latencyText_ = "Voicemeeter: +" + juce::String(juce::roundToInt(graphMs + frameMs + bufferMs)) + " ms (plug-ins "
+                       + juce::String(juce::roundToInt(graphMs)) + " + frame " + juce::String(juce::roundToInt(frameMs))
+                       + (bufferMs > 0.0 ? " + buffer " + juce::String(juce::roundToInt(bufferMs)) : juce::String())
+                       + ") | DSP " + juce::String(avgMs, 1) + "/" + juce::String(frameMs, 1) + " ms, max "
+                       + juce::String(maxMs, 1)
+                       + (glitches > 0 ? ", GLITCH " + juce::String(static_cast<int>(glitches))
+                                       : (over > 0 && voicemeeter_->bufferFrames() == 0 ? ", OVER " + juce::String(static_cast<int>(over)) : juce::String()));
         refreshTitle();
         return;
     }
@@ -988,7 +1008,7 @@ void MainWindow::openPluginSettings(host::graph::GraphEngine::NodeId id)
                    label->setBounds(padding, y, labelWidth, rowHeight);
 
                    auto* slider = new juce::Slider(juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
-                   slider->setRange(p.min, p.max, 0.01);
+                   slider->setRange(p.min, p.max, p.step > 0.0 ? p.step : 0.01);
                    slider->setValue(p.value, juce::dontSendNotification);
                    slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 80, rowHeight - 4);
                    addAndMakeVisible(slider);

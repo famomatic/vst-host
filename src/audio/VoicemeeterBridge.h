@@ -1,8 +1,11 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include <juce_audio_basics/juce_audio_basics.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -45,6 +48,14 @@ namespace host::audio
         /// then call setReady().
         std::function<void(double sampleRate, int frameSize)> onFormat;
 
+        /// Frames of buffering between Voicemeeter's audio thread and the lanes'
+        /// worker threads. 0 = process inside the callback (lowest latency, but a
+        /// chain slower than one frame makes Voicemeeter itself stutter). N > 0 =
+        /// the callback only copies audio; each lane is processed on its own
+        /// thread, N frames behind. Set before start().
+        void setBufferFrames(int frames) noexcept { bufferFrames_ = std::max(0, std::min(frames, 16)); }
+        [[nodiscard]] int bufferFrames() const noexcept { return bufferFrames_; }
+
         /// Connects to Voicemeeter and starts the callback for the given lanes.
         /// Returns an empty string on success, otherwise a message describing what
         /// went wrong.
@@ -57,7 +68,16 @@ namespace host::audio
 
         /// Diagnostics: processed buffers and the peak level of the selected strip
         /// before/after the graph (reset by calling takeStats()).
-        struct Stats { unsigned processed = 0, passedThrough = 0; float peakIn = 0.0f, peakOut = 0.0f; };
+        struct Stats
+        {
+            unsigned processed = 0, passedThrough = 0;
+            float peakIn = 0.0f, peakOut = 0.0f;
+            // Time spent in the lane's graph per callback (microseconds) and how
+            // many callbacks exceeded the frame time (those glitch Voicemeeter).
+            double avgUs = 0.0, maxUs = 0.0;
+            unsigned overBudget = 0;
+            unsigned underruns = 0; // buffered mode: output frames the worker was too late for (audible glitch)
+        };
         [[nodiscard]] Stats takeStats(size_t laneIndex = 0) noexcept;
         [[nodiscard]] size_t numLanes() const noexcept { return lanes_.size(); }
 
@@ -77,17 +97,31 @@ namespace host::audio
         static long callbackThunk(void* user, long command, void* data, long extra);
         long handleCallback(long command, void* data);
         void postFormat(double rate, int frame);
-
         struct LaneState
         {
             Lane lane;
             std::vector<float> scratch; // copy of the strip's input (2 x kMaxFrame)
             std::atomic<unsigned> processed { 0 }, passedThrough { 0 };
             std::atomic<float> peakIn { 0.0f }, peakOut { 0.0f };
+            std::atomic<std::uint64_t> sumUs { 0 };
+            std::atomic<unsigned> maxUs { 0 }, overBudget { 0 }, underruns { 0 };
+
+            // Buffered mode: ring of input/output frames and the worker thread.
+            std::vector<float> inSlots, outSlots; // capacity x (2 x slotFrames) floats each
+            juce::AbstractFifo inFifo { 1 }, outFifo { 1 };
+            juce::WaitableEvent wake;
+            std::unique_ptr<juce::Thread> worker;
+            int slotFrames = 0;
         };
+
+        void startWorker(LaneState& lane, int frames, double rate);
+        static void stopWorker(LaneState& lane);
+        void workerLoop(LaneState& lane, double rate);
+        void processFrame(LaneState& lane, const float* inL, const float* inR, float* outL, float* outR, int frames, double rate);
 
         std::unique_ptr<Api> api_;
         std::vector<std::unique_ptr<LaneState>> lanes_;
+        int bufferFrames_ { 0 };
         std::atomic<bool> running_ { false };
         std::atomic<bool> ready_ { false };
         std::atomic<double> formatRate_ { 0.0 };

@@ -30,9 +30,14 @@ hardware input strip(s) in place, so the only added latency is the chain itself.
   `last-session.json`). `Also process strips` adds more strips; each one has its own
   graph (plug-ins are stateful) saved in `session-strip<N>.json`. `Strip shown in
   editor` switches which graph the editor shows.
-- The callback runs on Voicemeeter's audio thread. A heavy chain that exceeds the
-  frame time can glitch Voicemeeter's whole audio: raise `pluginAsyncBlocks` or lower
-  Voicemeeter's sample rate.
+- The plug-in chain does not run on Voicemeeter's audio thread: the callback only
+  copies audio and each strip is processed on its own thread, `voicemeeterBufferFrames`
+  frames behind (default 3, i.e. 3 x frame time of extra latency). A slow chain
+  therefore cannot make Voicemeeter itself stutter; if it is too slow only the
+  processed strip glitches (shown as `GLITCH n` in the title bar, next to the
+  DSP time per frame). To reduce glitches: raise `voicemeeterBufferFrames`, or lower
+  Voicemeeter's sample rate (the chain costs about half at 48 kHz instead of 96 kHz).
+  `0` processes inside Voicemeeter's thread (lowest latency, needs a light chain).
 
 ## Sessions and crash handling
 
