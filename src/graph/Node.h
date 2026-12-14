@@ -21,6 +21,7 @@ struct NodeParameter
     double max { 1.0 };
     double defaultValue { 0.0 };
     bool automatable { false };
+    double step { 0.0 };       ///< Slider step in the generic panel; 0 = default (0.01)
 };
 
 struct ProcessContext

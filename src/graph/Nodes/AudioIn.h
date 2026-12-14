@@ -187,10 +187,10 @@ namespace host::graph::nodes
         {
             // 0=Auto polarity 1=Stereo raw 2=Left->both 3=Right->both 4=Mono sum
             return {
-                { "mode", "Input mode", static_cast<double>(savedMode_.load()), 0.0, 4.0, 0.0, false },
-                { "mute", "Mute (0/1)", muted_.load() ? 1.0 : 0.0, 0.0, 1.0, 0.0, false },
-                { "pushToTalk", "Push-to-talk (0/1)", pttEnabled_.load() ? 1.0 : 0.0, 0.0, 1.0, 0.0, false },
-                { "syncOffset", "Sync offset (ms)", static_cast<double>(syncOffsetMs_.load()), 0.0, kMaxOffsetMs, 0.0, false },
+                { "mode", "Input mode: 0 auto-stereo, 1 raw, 2 L->both (mono!), 3 R->both (mono!), 4 mono sum", static_cast<double>(savedMode_.load()), 0.0, 4.0, 0.0, false, 1.0 },
+                { "mute", "Mute (0/1)", muted_.load() ? 1.0 : 0.0, 0.0, 1.0, 0.0, false, 1.0 },
+                { "pushToTalk", "Push-to-talk (0/1)", pttEnabled_.load() ? 1.0 : 0.0, 0.0, 1.0, 0.0, false, 1.0 },
+                { "syncOffset", "Sync offset (ms)", static_cast<double>(syncOffsetMs_.load()), 0.0, kMaxOffsetMs, 0.0, false, 1.0 },
             };
         }
 
