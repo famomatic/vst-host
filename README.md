@@ -1,8 +1,69 @@
+# VST Host
+
+A low-latency Windows host for VST3/VST2 plug-ins and built-in effects, built on
+[JUCE](https://juce.com). Route a mic (or any input) through a chain of effects to
+an output device, or run it as an input insert inside Voicemeeter.
+
+## Features
+
+- Hosts **VST3** and **VST2** plug-ins; ASIO and WASAPI devices.
+- Two editing views: **List View** (simple chain: reorder, bypass, settings, remove)
+  and **Graph View** (full node graph with split/merge/mix routing). Per-node stereo
+  meters in both.
+- Built-in effects, all bypassable and saved with the project (see below).
+- Chain presets, autosaved sessions with backups, crash log.
+- Voicemeeter callback mode, low-latency audio path, English / Korean UI.
+
+## Built-in nodes
+
+| Category | Nodes |
+|---|---|
+| Routing | Audio In, Audio Out, Mix, Split, Merge, Channel Tap |
+| Effects | Gain, Equalizer, Compressor, Reverb, Delay, Limiter, Noise Gate, **Noise Profile** |
+
+**Bypass** - every effect (built-in or plug-in) has a Bypass toggle in the List View
+row and in its settings window. A bypassed node forwards its input unchanged; the state
+is stored in the project.
+
+**Noise Profile** - learnable broadband noise reducer (hiss, fan, white noise):
+
+1. Add *Noise Profile* and open its settings.
+2. While only the noise is present, press **Learn noise**; press **Stop learning**
+   after a few seconds. Audio passes through unmodified while learning.
+3. The learned spectrum is then subtracted from the signal. Tune with *Reduction (dB)*
+   (maximum attenuation) and *Sensitivity* (how aggressively the profile is subtracted).
+
+The profile is saved in the project. The node adds 768 samples of latency (reported to
+the graph's delay compensation).
+
+## Build
+
+Requirements: Windows, Visual Studio 2022 (C++20), CMake, Git.
+
+```bash
 git submodule update --init --recursive
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJUCE_BUILD_EXAMPLES=OFF
+cmake --build build --config Release --target VSTHostApp
+```
 
-cmake -B build -G "Visual Studio 17 2022" -A x64
+The binary is `build/src/VSTHostApp_artefacts/<Config>/VST Host.exe`. Use
+`--config Debug` while iterating.
 
-cmake --build build --config Release
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `src/audio/` | Device callbacks, resampling, Voicemeeter bridge |
+| `src/graph/` | `GraphEngine`, node definitions and factory (`Nodes/`) |
+| `src/gui/` | Main window, list/graph views, plug-in browser, preferences |
+| `src/host/` | VST3/VST2 hosting and scanning |
+| `src/persist/` | Project, config and chain-preset (JSON) persistence |
+| `src/util/` | Localization and helpers |
+| `tools/` | Diagnostic probes |
+| `resources/` | Sample cache and project fixtures |
+
+See `AGENTS.md` for contribution and verification guidelines.
+
 ## Latency
 
 Settings live in `%APPDATA%\VSTHost\config.json`. Defaults give the lowest latency;
