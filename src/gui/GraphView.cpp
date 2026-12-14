@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "gui/LevelMeter.h"
 #include "graph/Nodes/VstFx.h"
 #include "graph/NodeFactory.h"
 
@@ -169,6 +170,12 @@ public:
     [[nodiscard]] NodeId getId() const noexcept { return nodeId; }
     [[nodiscard]] Role getRole() const noexcept { return nodeRole; }
 
+    void updateMeter(float peakL, float peakR)
+    {
+        if (meter.update(peakL, peakR))
+            repaint(meterArea());
+    }
+
     void setDisplayName(const juce::String& newName)
     {
         if (displayName != newName)
@@ -296,6 +303,8 @@ public:
                    juce::Rectangle<int>(0, 0, getWidth(), getHeight()).reduced(14, 0).withTrimmedTop(36).withHeight(18),
                    juce::Justification::topLeft);
 
+        meter.paint(g, meterArea());
+
         drawConnector(g, { 12.0f, getHeight() / 2.0f }, numInputs > 0 || nodeRole == Role::Output);
         drawConnector(g, { getWidth() - 12.0f, getHeight() / 2.0f }, numOutputs > 0 || nodeRole == Role::Input);
     }
@@ -421,6 +430,8 @@ private:
     juce::String formatBadge;
     Role nodeRole { Role::General };
     bool isSelected { false };
+    StereoMeter meter;
+    [[nodiscard]] juce::Rectangle<int> meterArea() const { return { 24, getHeight() - 26, getWidth() - 48, 16 }; }
     int numInputs;
     int numOutputs;
     juce::ComponentDragger dragger;
@@ -433,9 +444,26 @@ GraphView::GraphView()
 {
     setInterceptsMouseClicks(true, true);
     setWantsKeyboardFocus(true);
+    startTimerHz(30);
 }
 
-GraphView::~GraphView() = default;
+GraphView::~GraphView()
+{
+    stopTimer();
+}
+
+void GraphView::timerCallback()
+{
+    if (! graph || ! isShowing())
+        return;
+
+    for (const auto& component : nodeComponents)
+    {
+        float l = 0.0f, r = 0.0f;
+        graph->takeNodePeaks(component->getId(), l, r);
+        component->updateMeter(l, r);
+    }
+}
 
 void GraphView::setOnRequestNodeSettings(std::function<void(NodeId)> callback)
 {

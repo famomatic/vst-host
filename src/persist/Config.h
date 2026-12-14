@@ -34,6 +34,8 @@ namespace host::persist
         // frame makes Voicemeeter itself stutter); N = process on a worker thread
         // N frames behind.
         int voicemeeterBufferFrames { 3 };
+        // Main editor view: false = node graph (advanced routing), true = list (simple serial chain).
+        bool listView { false };
     };
 
     class Config

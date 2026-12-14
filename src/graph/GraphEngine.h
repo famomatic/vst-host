@@ -61,6 +61,10 @@ public:
     /// output node, from the plug-ins' reported latencies. Valid after prepare().
     [[nodiscard]] int getLatencySamples() const noexcept { return latencySamples_.load(std::memory_order_relaxed); }
 
+    /// Peak output level (linear, L/R) of one node since the last call for
+    /// that node; resets its hold. Zero when the node is not in the runtime.
+    void takeNodePeaks(const NodeId& id, float& left, float& right) noexcept;
+
 private:
     // One incoming connection. PDC delays happen per edge: when branches of
     // different latency meet at a node, each earlier-arriving branch is
@@ -95,6 +99,8 @@ private:
         double sampleRate = 0.0;
         int blockSize = 0;
         bool pdcEnabled = true;
+        // 2 slots (L, R) per node, same order as `nodes`; audio thread max-holds, UI reads+resets.
+        std::unique_ptr<std::atomic<float>[]> peaks;
     };
 
     struct NodeEntry
@@ -127,6 +133,7 @@ private:
     bool pdcEnabled_ = true;
 
     std::atomic<int> latencySamples_ { 0 };
+
     std::atomic<bool> processingSuspended_ { false };
     std::atomic<int> inFlightProcessCallbacks_ { 0 };
     mutable std::mutex inFlightCallbackMutex_;

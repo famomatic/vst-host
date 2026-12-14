@@ -319,6 +319,7 @@ void GraphEngine::prepare()
             runtime->indexByNodeId[toKey(id)] = runtimeIndex;
             runtime->nodes.push_back(std::move(runtimeNode));
         }
+        runtime->peaks = std::make_unique<std::atomic<float>[]>(runtime->nodes.size() * 2); // zero-initialised
 
         for (const auto& entry : nodes_)
         {
@@ -412,6 +413,19 @@ void GraphEngine::prepare()
         resumeProcessingUnlocked();
         throw;
     }
+}
+
+void GraphEngine::takeNodePeaks(const NodeId& id, float& left, float& right) noexcept
+{
+    left = right = 0.0f;
+    auto runtime = runtimeState_.load(std::memory_order_acquire);
+    if (! runtime || ! runtime->peaks)
+        return;
+    const auto it = runtime->indexByNodeId.find(toKey(id));
+    if (it == runtime->indexByNodeId.end())
+        return;
+    left = runtime->peaks[it->second * 2].exchange(0.0f, std::memory_order_relaxed);
+    right = runtime->peaks[it->second * 2 + 1].exchange(0.0f, std::memory_order_relaxed);
 }
 
 int GraphEngine::process(juce::AudioBuffer<float>& buffer, const std::uint64_t* hostTimeNs)
@@ -577,6 +591,17 @@ int GraphEngine::process(juce::AudioBuffer<float>& buffer, const std::uint64_t* 
 
         if (runtimeNode.node != nullptr)
             runtimeNode.node->process(context);
+
+        if (runtime->peaks)
+        {
+            const size_t slot = static_cast<size_t>(&runtimeNode - runtime->nodes.data()) * 2;
+            const float l = runtimeNode.buffer.getMagnitude(0, 0, numSamples);
+            const float r = nodeOutputs > 1 ? runtimeNode.buffer.getMagnitude(1, 0, numSamples) : l; // mono: same on both bars
+            if (l > runtime->peaks[slot].load(std::memory_order_relaxed))
+                runtime->peaks[slot].store(l, std::memory_order_relaxed);
+            if (r > runtime->peaks[slot + 1].load(std::memory_order_relaxed))
+                runtime->peaks[slot + 1].store(r, std::memory_order_relaxed);
+        }
     }
 
     if (runtime->outputNodeIndex >= runtime->nodes.size())

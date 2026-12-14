@@ -17,6 +17,19 @@ namespace
         strings.set("menu.edit", "Edit");
         strings.set("menu.view", "View");
         strings.set("menu.view.console", "Show Console");
+        strings.set("menu.view.graph", "Graph View (advanced)");
+        strings.set("menu.view.list", "List View (simple)");
+        strings.set("preferences.tab.voicemeeter", "Voicemeeter");
+        strings.set("preferences.voicemeeter.enable", "Voicemeeter callback mode");
+        strings.set("preferences.voicemeeter.hint", "Runs the host as an input insert inside Voicemeeter instead of using an audio device.");
+        strings.set("list.up", "Up");
+        strings.set("list.down", "Down");
+        strings.set("list.settings", "Settings");
+        strings.set("list.remove", "Remove");
+        strings.set("list.bypass", "Bypass");
+        strings.set("list.add", "+ Add effect");
+        strings.set("list.openGraphView", "Open Graph View");
+        strings.set("list.notLinear", "This graph is not a single serial chain (parallel branches or unconnected nodes). Use the Graph View to edit it.");
         strings.set("menu.help", "Help");
 
         strings.set("menu.file.open", "Open Project...");
@@ -162,6 +175,19 @@ namespace
         strings.set("menu.edit", juce::String::fromUTF8("편집"));
         strings.set("menu.view", juce::String::fromUTF8("보기"));
         strings.set("menu.view.console", juce::String::fromUTF8("콘솔 보기"));
+        strings.set("menu.view.graph", juce::String::fromUTF8("그래프 뷰 (고급)"));
+        strings.set("menu.view.list", juce::String::fromUTF8("리스트 뷰 (간편)"));
+        strings.set("preferences.tab.voicemeeter", "Voicemeeter");
+        strings.set("preferences.voicemeeter.enable", juce::String::fromUTF8("Voicemeeter 콜백 모드"));
+        strings.set("preferences.voicemeeter.hint", juce::String::fromUTF8("오디오 장치 대신 Voicemeeter 안에서 입력 인서트로 동작합니다."));
+        strings.set("list.up", juce::String::fromUTF8("위로"));
+        strings.set("list.down", juce::String::fromUTF8("아래로"));
+        strings.set("list.settings", juce::String::fromUTF8("설정"));
+        strings.set("list.remove", juce::String::fromUTF8("삭제"));
+        strings.set("list.bypass", juce::String::fromUTF8("바이패스"));
+        strings.set("list.add", juce::String::fromUTF8("+ 이펙트 추가"));
+        strings.set("list.openGraphView", juce::String::fromUTF8("그래프 뷰 열기"));
+        strings.set("list.notLinear", juce::String::fromUTF8("이 그래프는 일직선 체인이 아닙니다(병렬 분기 또는 연결 안 된 노드). 그래프 뷰에서 편집하세요."));
         strings.set("menu.help", juce::String::fromUTF8("도움말"));
 
         strings.set("menu.file.open", juce::String::fromUTF8("프로젝트 열기..."));

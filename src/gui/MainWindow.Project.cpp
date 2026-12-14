@@ -84,7 +84,7 @@ bool MainWindow::loadStartupGraph()
                                                        host::i18n::tr("error.loadPreset.title"),
                                                        host::i18n::tr("error.loadPreset.message").replace("%1", fileToLoadCopy.getFullPathName()));
             }
-            graphView.refreshGraph(false);
+            refreshViews(false);
         });
     });
 
@@ -189,7 +189,7 @@ void MainWindow::initialiseGraph()
     graphEngine->setIO(inputId, outputId);
     graphEngine->connect(inputId, outputId);
     graphEngine->prepare();
-    graphView.refreshGraph(false);
+    refreshViews(false);
 }
 
 void MainWindow::rebuildGraphFromProject(const host::persist::Project& project,
@@ -504,11 +504,11 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project,
     {
         if (juce::MessageManager::getInstance()->isThisTheMessageThread())
         {
-            graphView.refreshGraph(false);
+            refreshViews(false);
         }
         else
         {
-            juce::MessageManager::callAsync([this]() { graphView.refreshGraph(false); });
+            juce::MessageManager::callAsync([this]() { refreshViews(false); });
         }
     }
 
@@ -731,7 +731,7 @@ void MainWindow::addPluginToGraph(const host::plugin::PluginInfo& info)
         }
     }
 
-   graphView.refreshGraph(true);
+   refreshViews(true);
    if (! newNodeId.isNull())
        graphView.focusOnNode(newNodeId);
 }
@@ -749,7 +749,7 @@ void MainWindow::addBuiltinNodeToGraph(const std::string& typeId)
         {
             const auto id = graphEngine->addNode(std::move(node));
             graphEngine->prepare();
-            graphView.refreshGraph(true);
+            refreshViews(true);
             graphView.focusOnNode(id);
         }
         catch (const std::exception&)
@@ -864,7 +864,7 @@ void MainWindow::addBuiltinNodeToGraph(const std::string& typeId)
     {
     }
 
-    graphView.refreshGraph(true);
+    refreshViews(true);
     if (! newNodeId.isNull())
         graphView.focusOnNode(newNodeId);
 }

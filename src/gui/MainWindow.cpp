@@ -59,10 +59,8 @@ namespace
         menuHelpShow,
         menuViewConsole,
         menuViewChainPresets,
-        menuVoicemeeter,
-        menuVoicemeeterStripBase = 100,  // + strip index: primary strip (radio)
-        menuVoicemeeterExtraBase = 200,  // + strip index: also process this strip (check)
-        menuVoicemeeterEditBase = 300    // + strip index: show this strip's graph in the editor (radio)
+        menuViewGraph,
+        menuViewList
     };
 
    constexpr int kPluginSettingsMinWidth = 480;
@@ -241,8 +239,16 @@ MainWindow::MainWindow()
         addBuiltinNodeToGraph(typeId);
     });
 
+    listView.setGraph(graphEngine);
+    listView.setOnRequestNodeSettings([this](host::graph::GraphEngine::NodeId id) { openPluginSettings(id); });
+    listView.setOnRequestAddNode([this](const std::string& typeId) { addBuiltinNodeToGraph(typeId); });
+    listView.setOnGraphEdited([this] { graphView.refreshGraph(true); });
+    listView.setOnRequestGraphView([this] { setListView(false); });
+
     leftPanel.addAndMakeVisible(pluginBrowser);
     rightPanel.addAndMakeVisible(graphView);
+    rightPanel.addChildComponent(listView);
+    setListView(config.getEngineSettings().listView);
 
     layoutManager.setItemLayout(0, 200, 400, 260);
     layoutManager.setItemLayout(1, 4, 8, 6);
@@ -325,8 +331,37 @@ void MainWindow::resized()
         juce::Component* comps[] = { &leftPanel, &resizerBar, &rightPanel };
         layoutManager.layOutComponents(comps, 3, area.getX(), area.getY(), area.getWidth(), area.getHeight(), false, true);
         pluginBrowser.setBounds(leftPanel.getLocalBounds());
-        graphView.setBounds(rightPanel.getLocalBounds());
+        layoutRightPanel();
     }
+}
+
+void MainWindow::layoutRightPanel()
+{
+    auto area = rightPanel.getLocalBounds();
+    graphView.setBounds(area);
+    listView.setBounds(area);
+}
+
+void MainWindow::setListView(bool useList)
+{
+    auto settings = config.getEngineSettings();
+    settings.listView = useList;
+    config.setEngineSettings(settings);
+
+    graphView.setVisible(! useList);
+    listView.setVisible(useList);
+    if (useList)
+        listView.refresh();
+    else
+        graphView.refreshGraph(true);
+    layoutRightPanel();
+    menuItemsChanged();
+}
+
+void MainWindow::refreshViews(bool preservePositions)
+{
+    graphView.refreshGraph(preservePositions);
+    listView.refresh();
 }
 
 juce::StringArray MainWindow::getMenuBarNames()
@@ -356,36 +391,12 @@ juce::PopupMenu MainWindow::getMenuForIndex(int menuIndex, const juce::String&)
     else if (menuIndex == 1)
     {
         menu.addItem(menuRescan, host::i18n::tr("menu.edit.rescan"));
-        menu.addSeparator();
-        menu.addItem(menuVoicemeeter, host::i18n::tr("menu.edit.voicemeeter"),
-                     host::audio::VoicemeeterBridge::isInstalled(), voicemeeterActive());
-
-        const auto vmSettings = config.getEngineSettings();
-        const auto stripLabel = [](int i) { return host::i18n::tr("menu.edit.voicemeeterStripItem").replace("%1", juce::String(i + 1)); };
-
-        juce::PopupMenu strips;
-        for (int i = 0; i < 5; ++i)
-            strips.addItem(menuVoicemeeterStripBase + i, stripLabel(i), true, vmSettings.voicemeeterStrip == i);
-        menu.addSubMenu(host::i18n::tr("menu.edit.voicemeeterStrip"), strips);
-
-        // Strips processed in addition to the primary one, each with its own graph.
-        juce::PopupMenu extras;
-        for (int i = 0; i < 5; ++i)
-            extras.addItem(menuVoicemeeterExtraBase + i, stripLabel(i), i != vmSettings.voicemeeterStrip,
-                           i != vmSettings.voicemeeterStrip && (vmSettings.voicemeeterExtraStrips & (1 << i)) != 0);
-        menu.addSubMenu(host::i18n::tr("menu.edit.voicemeeterExtra"), extras);
-
-        // Which strip's graph the editor shows (only while Voicemeeter mode runs).
-        juce::PopupMenu edit;
-        for (int i = 0; i < 5; ++i)
-        {
-            const bool hasLane = std::any_of(vmLanes_.begin(), vmLanes_.end(), [i](const auto& lane) { return lane->strip == i; });
-            edit.addItem(menuVoicemeeterEditBase + i, stripLabel(i), voicemeeterActive() && hasLane, hasLane && editLaneStrip_ == i);
-        }
-        menu.addSubMenu(host::i18n::tr("menu.edit.voicemeeterEdit"), edit);
     }
    else if (menuIndex == 2)
    {
+       menu.addItem(menuViewGraph, host::i18n::tr("menu.view.graph"), true, ! config.getEngineSettings().listView);
+       menu.addItem(menuViewList, host::i18n::tr("menu.view.list"), true, config.getEngineSettings().listView);
+       menu.addSeparator();
        const bool consoleVisible = consoleWindow != nullptr && consoleWindow->isVisible();
        menu.addItem(menuViewConsole, host::i18n::tr("menu.view.console"), true, consoleVisible);
        const bool chainVisible = chainPresetWindow != nullptr && chainPresetWindow->isVisible();
@@ -411,47 +422,13 @@ void MainWindow::menuItemSelected(int menuItemID, int)
             if (pluginScanner)
                 pluginScanner->scanAsync();
             break;
-        case menuVoicemeeter: setVoicemeeterMode(! voicemeeterActive()); break;
+        case menuViewGraph: setListView(false); break;
+        case menuViewList:  setListView(true); break;
         case menuExit:      exitApplication(); break;
         case menuHelpShow:  showHelpDialog(); break;
        case menuViewConsole: toggleConsoleWindow(); break;
        case menuViewChainPresets: toggleChainPresetPanel(); break;
        default:
-            if (menuItemID >= menuVoicemeeterStripBase && menuItemID < menuVoicemeeterStripBase + 5)
-            {
-                auto settings = config.getEngineSettings();
-                settings.voicemeeterStrip = menuItemID - menuVoicemeeterStripBase;
-                settings.voicemeeterExtraStrips &= ~(1 << settings.voicemeeterStrip); // primary is never also an extra
-                config.setEngineSettings(settings);
-                if (voicemeeterActive())
-                {
-                    setVoicemeeterMode(false); // restart on the new strip
-                    setVoicemeeterMode(true);
-                }
-                else
-                {
-                    saveConfiguration();
-                }
-            }
-            else if (menuItemID >= menuVoicemeeterExtraBase && menuItemID < menuVoicemeeterExtraBase + 5)
-            {
-                auto settings = config.getEngineSettings();
-                settings.voicemeeterExtraStrips ^= (1 << (menuItemID - menuVoicemeeterExtraBase));
-                config.setEngineSettings(settings);
-                if (voicemeeterActive())
-                {
-                    setVoicemeeterMode(false); // restart with the new set of lanes
-                    setVoicemeeterMode(true);
-                }
-                else
-                {
-                    saveConfiguration();
-                }
-            }
-            else if (menuItemID >= menuVoicemeeterEditBase && menuItemID < menuVoicemeeterEditBase + 5)
-            {
-                showLaneInEditor(menuItemID - menuVoicemeeterEditBase);
-            }
             break;
     }
 }
@@ -660,7 +637,8 @@ void MainWindow::showLaneInEditor(int strip)
         graphEngine = lane->graph;
         graphView.setGraph(graphEngine);
         graphView.refreshGraph(false);
-        menuItemsChanged();
+        listView.setGraph(graphEngine);
+            menuItemsChanged();
         updateLatencyReadout();
         return;
     }
@@ -759,7 +737,8 @@ void MainWindow::setVoicemeeterMode(bool enable)
         graphEngine = primaryGraph_;
         graphView.setGraph(graphEngine);
         graphView.refreshGraph(false);
-        lastSavedSessionJson_ = vmLanes_.empty() ? lastSavedSessionJson_ : vmLanes_.front()->lastSavedJson;
+        listView.setGraph(graphEngine);
+            lastSavedSessionJson_ = vmLanes_.empty() ? lastSavedSessionJson_ : vmLanes_.front()->lastSavedJson;
         vmLanes_.clear();
 
         // Back to the configured engine format and the audio device.
@@ -1112,7 +1091,7 @@ void MainWindow::openPluginSettings(host::graph::GraphEngine::NodeId id)
                                                                                   id,
                                                                                   [this]()
                                                                                   {
-                                                                                      graphView.refreshGraph(true);
+                                                                                      refreshViews(true);
                                                                                   });
 
     // If the plugin-settings dialog for this exact node is already open,
@@ -1167,6 +1146,39 @@ void MainWindow::changeListenerCallback(juce::ChangeBroadcaster* source)
         refreshTranslations();
 }
 
+host::gui::VoicemeeterHooks MainWindow::makeVoicemeeterHooks()
+{
+    juce::Component::SafePointer<MainWindow> safe(this);
+    host::gui::VoicemeeterHooks hooks;
+    hooks.isActive = [safe] { return safe != nullptr && safe->voicemeeterActive(); };
+    hooks.setEnabled = [safe](bool on) { if (safe != nullptr) safe->setVoicemeeterMode(on); };
+    hooks.stripsChanged = [safe]
+    {
+        if (safe == nullptr)
+            return;
+        if (safe->voicemeeterActive())
+        {
+            safe->setVoicemeeterMode(false); // restart with the new set of lanes
+            safe->setVoicemeeterMode(true);
+        }
+        else
+        {
+            safe->saveConfiguration();
+        }
+    };
+    hooks.laneStrips = [safe]
+    {
+        std::vector<int> strips;
+        if (safe != nullptr)
+            for (const auto& lane : safe->vmLanes_)
+                strips.push_back(lane->strip);
+        return strips;
+    };
+    hooks.editStrip = [safe] { return safe != nullptr ? safe->editLaneStrip_ : 0; };
+    hooks.showLane = [safe] (int strip) { if (safe != nullptr) safe->showLaneInEditor(strip); };
+    return hooks;
+}
+
 void MainWindow::openPreferences()
 {
     juce::DialogWindow::LaunchOptions options;
@@ -1177,7 +1189,8 @@ void MainWindow::openPreferences()
                                                                  [this](const host::persist::Config&)
                                                                  {
                                                                      saveConfiguration();
-                                                                 }));
+                                                                 },
+                                                                 makeVoicemeeterHooks()));
     options.dialogTitle = host::i18n::tr("dialog.preferences.title");
     options.componentToCentreAround = this;
     options.useNativeTitleBar = true;

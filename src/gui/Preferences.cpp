@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "audio/VoicemeeterBridge.h"
 #include "util/Localization.h"
 
 namespace host::gui
@@ -31,18 +32,21 @@ namespace host::gui
                                                std::shared_ptr<host::plugin::PluginScanner> scanner,
                                                juce::AudioDeviceManager& manager,
                                                host::persist::Config& configIn,
-                                               std::function<void(const host::persist::Config&)> onConfigChangedIn)
+                                               std::function<void(const host::persist::Config&)> onConfigChangedIn,
+                                               VoicemeeterHooks voicemeeterHooksIn)
         : deviceEngine(engine),
           pluginScanner(std::move(scanner)),
           deviceManager(manager),
           config(configIn),
-          onConfigChanged(std::move(onConfigChangedIn))
+          onConfigChanged(std::move(onConfigChangedIn)),
+          vm(std::move(voicemeeterHooksIn))
     {
         setSize(680, 620);
         addAndMakeVisible(tabs);
         buildAudioTab();
         buildPluginTab();
         buildStartupTab();
+        buildVoicemeeterTab();
         pluginPathList.setRowHeight(24);
         host::i18n::manager().addChangeListener(this);
         // The AudioDeviceSelectorComponent mutates the device setup directly;
@@ -71,6 +75,7 @@ namespace host::gui
         layoutAudioTab();
         layoutPluginTab();
         layoutStartupTab();
+        layoutVoicemeeterTab();
     }
 
     void PreferencesComponent::parentHierarchyChanged()
@@ -327,6 +332,126 @@ namespace host::gui
         refreshLanguageOptions();
     }
 
+    void PreferencesComponent::buildVoicemeeterTab()
+    {
+        vmTab = new juce::Component();
+        const auto stripLabel = [](int i) { return tr("menu.edit.voicemeeterStripItem").replace("%1", juce::String(i + 1)); };
+
+        for (auto* label : { &vmHint, &vmPrimaryLabel, &vmExtraLabel, &vmEditLabel })
+        {
+            label->setJustificationType(juce::Justification::centredLeft);
+            label->setColour(juce::Label::textColourId, juce::Colours::whitesmoke);
+            vmTab->addAndMakeVisible(*label);
+        }
+        vmHint.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+
+        for (int i = 0; i < 5; ++i)
+        {
+            vmPrimaryBox.addItem(stripLabel(i), i + 1);
+            vmEditBox.addItem(stripLabel(i), i + 1);
+            vmExtraToggles[i].setButtonText(stripLabel(i));
+            vmTab->addAndMakeVisible(vmExtraToggles[i]);
+            vmExtraToggles[i].onClick = [this, i]
+            {
+                if (isUpdating)
+                    return;
+                auto settings = config.getEngineSettings();
+                if (vmExtraToggles[i].getToggleState())
+                    settings.voicemeeterExtraStrips |= (1 << i);
+                else
+                    settings.voicemeeterExtraStrips &= ~(1 << i);
+                config.setEngineSettings(settings);
+                if (vm.stripsChanged)
+                    vm.stripsChanged();
+                refreshVoicemeeterControls();
+            };
+        }
+
+        vmEnableToggle.onClick = [this]
+        {
+            if (isUpdating)
+                return;
+            if (vm.setEnabled)
+                vm.setEnabled(vmEnableToggle.getToggleState());
+            refreshVoicemeeterControls(); // reflects a failed start too
+        };
+
+        vmPrimaryBox.onChange = [this]
+        {
+            if (isUpdating || vmPrimaryBox.getSelectedId() <= 0)
+                return;
+            auto settings = config.getEngineSettings();
+            settings.voicemeeterStrip = vmPrimaryBox.getSelectedId() - 1;
+            settings.voicemeeterExtraStrips &= ~(1 << settings.voicemeeterStrip); // primary is never also an extra
+            config.setEngineSettings(settings);
+            if (vm.stripsChanged)
+                vm.stripsChanged();
+            refreshVoicemeeterControls();
+        };
+
+        vmEditBox.onChange = [this]
+        {
+            if (isUpdating || vmEditBox.getSelectedId() <= 0)
+                return;
+            if (vm.showLane)
+                vm.showLane(vmEditBox.getSelectedId() - 1);
+        };
+
+        vmTab->addAndMakeVisible(vmEnableToggle);
+        vmTab->addAndMakeVisible(vmPrimaryBox);
+        vmTab->addAndMakeVisible(vmEditBox);
+
+        tabs.addTab(tr("preferences.tab.voicemeeter"), juce::Colours::grey, vmTab, true);
+        refreshVoicemeeterControls();
+    }
+
+    void PreferencesComponent::refreshVoicemeeterControls()
+    {
+        const juce::ScopedValueSetter<bool> guard(isUpdating, true);
+        const auto settings = config.getEngineSettings();
+        const bool installed = host::audio::VoicemeeterBridge::isInstalled();
+        const bool active = vm.isActive && vm.isActive();
+
+        vmEnableToggle.setEnabled(installed && static_cast<bool>(vm.setEnabled));
+        vmEnableToggle.setToggleState(active, juce::dontSendNotification);
+        vmPrimaryBox.setSelectedId(settings.voicemeeterStrip + 1, juce::dontSendNotification);
+        for (int i = 0; i < 5; ++i)
+        {
+            vmExtraToggles[i].setEnabled(i != settings.voicemeeterStrip);
+            vmExtraToggles[i].setToggleState(i != settings.voicemeeterStrip && (settings.voicemeeterExtraStrips & (1 << i)) != 0,
+                                             juce::dontSendNotification);
+        }
+
+        // The editor can only show strips that currently have a lane.
+        const auto lanes = vm.laneStrips ? vm.laneStrips() : std::vector<int>();
+        for (int i = 0; i < 5; ++i)
+            vmEditBox.setItemEnabled(i + 1, active && std::find(lanes.begin(), lanes.end(), i) != lanes.end());
+        vmEditBox.setEnabled(active);
+        vmEditBox.setSelectedId((vm.editStrip ? vm.editStrip() : 0) + 1, juce::dontSendNotification);
+    }
+
+    void PreferencesComponent::layoutVoicemeeterTab()
+    {
+        if (vmTab == nullptr)
+            return;
+
+        auto area = vmTab->getLocalBounds().reduced(20);
+        vmEnableToggle.setBounds(area.removeFromTop(30));
+        vmHint.setBounds(area.removeFromTop(44));
+        area.removeFromTop(10);
+        auto row = area.removeFromTop(32);
+        vmPrimaryLabel.setBounds(row.removeFromLeft(200));
+        vmPrimaryBox.setBounds(row.removeFromLeft(160).reduced(4));
+        area.removeFromTop(10);
+        vmExtraLabel.setBounds(area.removeFromTop(28));
+        for (int i = 0; i < 5; ++i)
+            vmExtraToggles[i].setBounds(area.removeFromTop(26).withTrimmedLeft(20));
+        area.removeFromTop(10);
+        row = area.removeFromTop(32);
+        vmEditLabel.setBounds(row.removeFromLeft(200));
+        vmEditBox.setBounds(row.removeFromLeft(160).reduced(4));
+    }
+
     void PreferencesComponent::refreshEngineControls()
     {
         // Note: we intentionally do NOT set isUpdating here. isUpdating guards
@@ -523,6 +648,13 @@ namespace host::gui
             tabs.setTabName(1, tr("preferences.tab.plugins"));
         if (tabs.getNumTabs() >= 3)
             tabs.setTabName(2, tr("preferences.tab.startup"));
+        if (tabs.getNumTabs() >= 4)
+            tabs.setTabName(3, tr("preferences.tab.voicemeeter"));
+        vmEnableToggle.setButtonText(tr("preferences.voicemeeter.enable"));
+        vmHint.setText(tr("preferences.voicemeeter.hint"), juce::dontSendNotification);
+        vmPrimaryLabel.setText(tr("menu.edit.voicemeeterStrip"), juce::dontSendNotification);
+        vmExtraLabel.setText(tr("menu.edit.voicemeeterExtra"), juce::dontSendNotification);
+        vmEditLabel.setText(tr("menu.edit.voicemeeterEdit"), juce::dontSendNotification);
 
         refreshLanguageOptions();
         updateDefaultPresetDisplay();

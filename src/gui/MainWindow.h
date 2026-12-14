@@ -6,6 +6,7 @@
 #include "audio/VoicemeeterBridge.h"
 #include "graph/GraphEngine.h"
 #include "gui/GraphView.h"
+#include "gui/ListView.h"
 #include "gui/PluginBrowser.h"
 #include "gui/ChainPresetPanel.h"
 #include "gui/Preferences.h"
@@ -43,6 +44,7 @@ private:
 
     void initialiseGraph();
     void openPreferences();
+    host::gui::VoicemeeterHooks makeVoicemeeterHooks();
     void loadProject();
     void saveProject();
     void rebuildGraphFromProject(const host::persist::Project& project,
@@ -74,6 +76,11 @@ private:
     // Voicemeeter callback mode: the host runs as an input insert inside
     // Voicemeeter instead of using an audio device (and a virtual cable).
     void setVoicemeeterMode(bool enable);
+    // Graph view (advanced routing) or list view (simple serial chain).
+    void setListView(bool useList);
+    // Refresh both editors after the graph changed.
+    void refreshViews(bool preservePositions);
+    void layoutRightPanel();
     void showLaneInEditor(int strip);
     [[nodiscard]] juce::File laneSessionFile(int strip) const;
     void applyVoicemeeterFormat(double sampleRate, int frameSize);
@@ -91,6 +98,7 @@ private:
 
     std::unique_ptr<juce::MenuBarComponent> menuBar;
     host::gui::GraphView graphView;
+    host::gui::ListView listView;
     host::gui::PluginBrowser pluginBrowser;
     juce::StretchableLayoutManager layoutManager;
     juce::StretchableLayoutResizerBar resizerBar { &layoutManager, 1, true };

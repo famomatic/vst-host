@@ -11,7 +11,8 @@
 
 namespace host::gui
 {
-    class GraphView : public juce::Component
+    class GraphView : public juce::Component,
+                      private juce::Timer
     {
     public:
         using NodeId = host::graph::GraphEngine::NodeId;
@@ -35,6 +36,7 @@ namespace host::gui
         bool keyPressed(const juce::KeyPress& key) override;
 
     private:
+        void timerCallback() override;
         class NodeComponent;
         friend class NodeComponent;
 

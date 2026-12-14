@@ -12,6 +12,17 @@
 
 namespace host::gui
 {
+    // Voicemeeter callback mode lives in MainWindow; the preferences tab drives it through these.
+    struct VoicemeeterHooks
+    {
+        std::function<bool()> isActive;
+        std::function<void(bool)> setEnabled;
+        std::function<void()> stripsChanged;          // primary/extra strip selection was edited in config
+        std::function<std::vector<int>()> laneStrips; // strips that currently have a lane (empty when inactive)
+        std::function<int()> editStrip;               // strip whose graph the editor shows
+        std::function<void(int)> showLane;
+    };
+
     class PreferencesComponent : public juce::Component,
                                  private juce::ListBoxModel,
                                  private juce::ChangeListener
@@ -21,7 +32,8 @@ namespace host::gui
                              std::shared_ptr<host::plugin::PluginScanner> scanner,
                              juce::AudioDeviceManager& deviceManager,
                              host::persist::Config& configIn,
-                             std::function<void(const host::persist::Config&)> onConfigChangedIn);
+                             std::function<void(const host::persist::Config&)> onConfigChangedIn,
+                             VoicemeeterHooks voicemeeterHooksIn = {});
         ~PreferencesComponent() override;
 
         void paint(juce::Graphics& g) override;
@@ -32,6 +44,9 @@ namespace host::gui
         void buildAudioTab();
         void buildPluginTab();
         void buildStartupTab();
+        void buildVoicemeeterTab();
+        void layoutVoicemeeterTab();
+        void refreshVoicemeeterControls();
         void layoutAudioTab();
         void layoutPluginTab();
         void layoutStartupTab();
@@ -49,6 +64,12 @@ namespace host::gui
         juce::AudioDeviceManager& deviceManager;
         host::persist::Config& config;
         std::function<void(const host::persist::Config&)> onConfigChanged;
+        VoicemeeterHooks vm;
+        juce::Component* vmTab { nullptr };
+        juce::ToggleButton vmEnableToggle;
+        juce::Label vmHint, vmPrimaryLabel, vmExtraLabel, vmEditLabel;
+        juce::ComboBox vmPrimaryBox, vmEditBox;
+        juce::ToggleButton vmExtraToggles[5];
 
         juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
         juce::Component* audioTab { nullptr };

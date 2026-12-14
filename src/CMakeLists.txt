@@ -21,6 +21,8 @@ set(SOURCES
     ${SRC_DIR}/gui/MainWindow.cpp
     ${SRC_DIR}/gui/MainWindow.Project.cpp
     ${SRC_DIR}/gui/GraphView.cpp
+    ${SRC_DIR}/gui/ListView.cpp
+    ${SRC_DIR}/gui/LevelMeter.cpp
     ${SRC_DIR}/gui/Preferences.cpp
     ${SRC_DIR}/gui/PluginBrowser.cpp
     ${SRC_DIR}/gui/PluginSettingsComponent.cpp
