@@ -8,6 +8,7 @@
 #include "graph/Nodes/ReverbNode.h"
 #include "graph/Nodes/DelayNode.h"
 #include "graph/Nodes/NoiseGateNode.h"
+#include "graph/Nodes/NoiseProfileNode.h"
 #include "graph/Nodes/LimiterNode.h"
 #include "graph/Nodes/Merge.h"
 #include "graph/Nodes/Mix.h"
@@ -40,6 +41,7 @@ namespace
             { "Reverb",   "Reverb",    "Effects", 2, 2 },
             { "Delay",    "Delay",     "Effects", 2, 2 },
             { "NoiseGate","Noise Gate","Effects", 2, 2 },
+            { "NoiseProfile","Noise Profile","Effects", 2, 2 },
             { "Limiter",  "Limiter",   "Effects", 2, 2 },
             { "Mix",      "Mix",       "Routing", 2, 2 },
             { "Split",    "Split",     "Routing", 2, 2 },
@@ -75,6 +77,8 @@ std::unique_ptr<Node> NodeFactory::create(const std::string& typeId)
         return std::make_unique<nodes::DelayNode>();
     if (n == "noisegate" || n == "gate")
         return std::make_unique<nodes::NoiseGateNode>();
+    if (n == "noiseprofile" || n == "denoise")
+        return std::make_unique<nodes::NoiseProfileNode>();
     if (n == "limiter")
         return std::make_unique<nodes::LimiterNode>();
     if (n == "mix")

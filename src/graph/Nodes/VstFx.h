@@ -19,8 +19,8 @@ namespace host::graph::nodes
                   std::optional<host::plugin::PluginInfo> pluginInfo = std::nullopt);
         ~VstFxNode() override = default;
 
-        void setBypassed(bool shouldBypass) noexcept { bypassed_.store(shouldBypass); }
-        [[nodiscard]] bool isBypassed() const noexcept { return bypassed_.load(); }
+        void setBypassed(bool shouldBypass) noexcept override { bypassed_.store(shouldBypass); }
+        [[nodiscard]] bool isBypassed() const noexcept override { return bypassed_.load(); }
 
         void prepare(double sampleRate, int blockSize) override;
        void process(ProcessContext& ctx) override;

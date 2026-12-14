@@ -142,6 +142,12 @@ namespace
         strings.set("plugin.settings.outputs", "Output channels");
         strings.set("plugin.settings.latency", "Reported latency");
         strings.set("plugin.settings.bypass", "Bypass processing");
+        strings.set("effect.bypass", "Bypass");
+        strings.set("effect.learn.start", "Learn noise");
+        strings.set("effect.learn.stop", "Stop learning");
+        strings.set("effect.learn.none", "No noise profile yet. Press Learn while only the noise is present.");
+        strings.set("effect.learn.active", "Learning... keep the signal silent (noise only).");
+        strings.set("effect.learn.ready", "Noise profile ready.");
         strings.set("plugin.settings.openEditor", "Open plug-in editor");
         strings.set("plugin.settings.savePreset", "Save Preset...");
         strings.set("plugin.settings.loadPreset", "Load Preset...");
@@ -300,6 +306,12 @@ namespace
         strings.set("plugin.settings.outputs", juce::String::fromUTF8("출력 채널"));
         strings.set("plugin.settings.latency", juce::String::fromUTF8("보고된 레이턴시"));
         strings.set("plugin.settings.bypass", juce::String::fromUTF8("이 플러그인 우회"));
+        strings.set("effect.bypass", juce::String::fromUTF8("바이패스"));
+        strings.set("effect.learn.start", juce::String::fromUTF8("노이즈 학습"));
+        strings.set("effect.learn.stop", juce::String::fromUTF8("학습 종료"));
+        strings.set("effect.learn.none", juce::String::fromUTF8("노이즈 프로파일 없음. 잡음만 들어올 때 학습을 누르세요."));
+        strings.set("effect.learn.active", juce::String::fromUTF8("학습 중... 잡음만 들어오게 하세요."));
+        strings.set("effect.learn.ready", juce::String::fromUTF8("노이즈 프로파일 준비됨."));
         strings.set("plugin.settings.openEditor", juce::String::fromUTF8("플러그인 편집창 열기"));
         strings.set("plugin.settings.savePreset", juce::String::fromUTF8("프리셋 저장..."));
         strings.set("plugin.settings.loadPreset", juce::String::fromUTF8("프리셋 불러오기..."));

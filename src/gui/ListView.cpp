@@ -35,7 +35,7 @@ namespace host::gui
     {
     public:
         Row(ListView& ownerIn, size_t indexIn, NodeId idIn, const juce::String& title, bool movable, bool removable,
-            bool hasSettings, bool isVst, bool bypassed, bool canUp, bool canDown)
+            bool hasSettings, bool canBypass, bool bypassed, bool canUp, bool canDown)
             : owner(ownerIn), index(indexIn), id(idIn), titleText(title)
         {
             const auto setup = [this](juce::TextButton& b, const juce::String& text, bool enabled, std::function<void()> fn)
@@ -55,15 +55,14 @@ namespace host::gui
             });
             setup(removeButton, tr("list.remove"), removable, [this] { owner.removeNode(index); });
 
-            if (isVst)
+            if (canBypass)
             {
                 bypassToggle.setButtonText(tr("list.bypass"));
                 bypassToggle.setToggleState(bypassed, juce::dontSendNotification);
                 bypassToggle.onClick = [this]
                 {
                     if (auto node = owner.graph_ ? owner.graph_->getNode(id) : nullptr)
-                        if (auto* vst = dynamic_cast<host::graph::nodes::VstFxNode*>(node.get()))
-                            vst->setBypassed(bypassToggle.getToggleState());
+                        node->setBypassed(bypassToggle.getToggleState());
                 };
                 addAndMakeVisible(bypassToggle);
             }
@@ -242,11 +241,11 @@ namespace host::gui
 
                 const bool isVst = node && dynamic_cast<host::graph::nodes::VstFxNode*>(node.get()) != nullptr;
                 const bool hasSettings = node && (isVst || ! node->getParameters().empty());
-                const bool bypassed = isVst && static_cast<host::graph::nodes::VstFxNode*>(node.get())->isBypassed();
+                const bool bypassed = node && node->isBypassed();
                 const bool canUp = i >= 2;                      // index 0 is the input node
                 const bool canDown = i + 2 < chain_.size();     // last is the output node
 
-                auto* row = rows_.add(new Row(*this, i, chain_[i], title, ! structural, ! structural, hasSettings, isVst,
+                auto* row = rows_.add(new Row(*this, i, chain_[i], title, ! structural, ! structural, hasSettings, ! structural,
                                               bypassed, canUp, canDown));
                 rowsHolder_.addAndMakeVisible(row);
             }

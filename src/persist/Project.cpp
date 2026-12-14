@@ -136,6 +136,7 @@ namespace
                         {
                             definition.pluginState.fromBase64Encoding(stateVar.toString());
                         }
+                        definition.extraState = readString(nodeObj->getProperty("extraState"));
                         if (auto paramsVar = nodeObj->getProperty("parameters"); ! paramsVar.isVoid())
                             definition.parameters = juce::JSON::toString(paramsVar);
                         nodes.push_back(std::move(definition));
@@ -248,8 +249,20 @@ namespace
                             pObj->setProperty("value", p.value);
                             paramsArray.add(juce::var(pObj.get()));
                         }
+                        // Bypass is stored as a pseudo-parameter so old readers ignore it.
+                        juce::DynamicObject::Ptr bypassObj(new juce::DynamicObject());
+                        bypassObj->setProperty("id", "bypass");
+                        bypassObj->setProperty("value", node->isBypassed() ? 1.0 : 0.0);
+                        paramsArray.add(juce::var(bypassObj.get()));
                         nodeObj->setProperty("parameters", juce::var(paramsArray));
                     }
+                }
+
+                if (dynamic_cast<const host::graph::nodes::VstFxNode*>(node.get()) == nullptr)
+                {
+                    const auto extra = node->saveExtraState();
+                    if (! extra.empty())
+                        nodeObj->setProperty("extraState", juce::String(extra));
                 }
 
                 nodeArray.add(juce::var(nodeObj.get()));

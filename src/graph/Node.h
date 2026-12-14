@@ -2,6 +2,7 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -78,5 +79,18 @@ public:
     /// parameter changes. Effect nodes override this to pull values from the
     /// queue into smoothed targets. Default: no-op.
     virtual void applyParameterChanges() {}
+
+    /// Opaque extra state (base64 text) that does not fit NodeParameter, e.g. a
+    /// learned noise profile. Empty = nothing to persist.
+    virtual std::string saveExtraState() const { return {}; }
+    virtual void loadExtraState(const std::string& state) { juce::ignoreUnused(state); }
+
+    /// Bypass: while true the engine forwards the node's input to its output
+    /// instead of calling process(). Safe to toggle from any thread.
+    virtual void setBypassed(bool shouldBypass) noexcept { bypassed_.store(shouldBypass, std::memory_order_relaxed); }
+    [[nodiscard]] virtual bool isBypassed() const noexcept { return bypassed_.load(std::memory_order_relaxed); }
+
+private:
+    std::atomic<bool> bypassed_ { false };
 };
 } // namespace host::graph

@@ -19,6 +19,7 @@
 #include "graph/Nodes/AudioOut.h"
 #include "graph/Nodes/GainNode.h"
 #include "graph/Nodes/Merge.h"
+#include "graph/Nodes/NoiseProfileNode.h"
 #include "graph/Nodes/Mix.h"
 #include "graph/Nodes/Split.h"
 #include "graph/Nodes/VstFx.h"
@@ -965,7 +966,7 @@ void MainWindow::openPluginSettings(host::graph::GraphEngine::NodeId id)
        if (params.empty())
            return;
 
-       struct EffectParameterPanel : public juce::Component
+       struct EffectParameterPanel : public juce::Component, private juce::Timer
        {
            EffectParameterPanel(std::shared_ptr<host::graph::Node> nodeIn,
                                 std::vector<host::graph::NodeParameter> paramsIn)
@@ -976,6 +977,34 @@ void MainWindow::openPluginSettings(host::graph::GraphEngine::NodeId id)
                const int padding = 12;
 
                int y = padding;
+
+               bypassToggle.setButtonText(host::i18n::tr("effect.bypass"));
+               bypassToggle.setColour(juce::ToggleButton::textColourId, juce::Colours::whitesmoke);
+               bypassToggle.setToggleState(node->isBypassed(), juce::dontSendNotification);
+               bypassToggle.onClick = [this] { node->setBypassed(bypassToggle.getToggleState()); };
+               addAndMakeVisible(bypassToggle);
+               bypassToggle.setBounds(padding, y, 120, rowHeight);
+
+               if (auto* np = dynamic_cast<host::graph::nodes::NoiseProfileNode*>(node.get()))
+               {
+                   noiseNode = np;
+                   learnButton.onClick = [this]
+                   {
+                       noiseNode->setLearning(! noiseNode->isLearning());
+                       updateLearnUi();
+                   };
+                   addAndMakeVisible(learnButton);
+                   learnButton.setBounds(padding + labelWidth + 4, y + 2, 140, rowHeight - 4);
+
+                   statusLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+                   addAndMakeVisible(statusLabel);
+                   y += rowHeight + 4;
+                   statusLabel.setBounds(padding, y, labelWidth + 4 + 320 + 80, rowHeight);
+                   updateLearnUi();
+                   startTimerHz(5);
+               }
+               y += rowHeight + 4;
+
                sliders.reserve(params.size());
                labels.reserve(params.size());
                for (auto& p : params)
@@ -1014,8 +1043,27 @@ void MainWindow::openPluginSettings(host::graph::GraphEngine::NodeId id)
                setSize(padding * 2 + labelWidth + 4 + 320 + 80, y + padding);
            }
 
+           ~EffectParameterPanel() override { stopTimer(); }
+
            void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::darkgrey.darker(0.4f)); }
 
+           void timerCallback() override { updateLearnUi(); }
+
+           void updateLearnUi()
+           {
+               if (noiseNode == nullptr)
+                   return;
+               const bool learning = noiseNode->isLearning();
+               learnButton.setButtonText(host::i18n::tr(learning ? "effect.learn.stop" : "effect.learn.start"));
+               statusLabel.setText(host::i18n::tr(learning ? "effect.learn.active"
+                                                           : (noiseNode->hasProfile() ? "effect.learn.ready" : "effect.learn.none")),
+                                   juce::dontSendNotification);
+           }
+
+           juce::ToggleButton bypassToggle;
+           juce::TextButton learnButton;
+           juce::Label statusLabel;
+           host::graph::nodes::NoiseProfileNode* noiseNode { nullptr };
            std::shared_ptr<host::graph::Node> node;
            std::vector<host::graph::NodeParameter> params;
            std::vector<std::unique_ptr<juce::Label>> labels;

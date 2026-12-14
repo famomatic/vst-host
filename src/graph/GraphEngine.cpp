@@ -590,7 +590,27 @@ int GraphEngine::process(juce::AudioBuffer<float>& buffer, const std::uint64_t* 
         };
 
         if (runtimeNode.node != nullptr)
-            runtimeNode.node->process(context);
+        {
+            if (runtimeNode.node->isBypassed())
+            {
+                // Bypassed: forward input to output (channel-wrapped, silence if no input).
+                for (int ch = 0; ch < nodeOutputs; ++ch)
+                {
+                    float* dest = outPointers[static_cast<size_t>(ch)];
+                    if (dest == nullptr)
+                        continue;
+                    const float* src = nodeInputs > 0 ? inPointers[static_cast<size_t>(ch % nodeInputs)] : nullptr;
+                    if (src != nullptr)
+                        juce::FloatVectorOperations::copy(dest, src, numSamples);
+                    else
+                        juce::FloatVectorOperations::clear(dest, numSamples);
+                }
+            }
+            else
+            {
+                runtimeNode.node->process(context);
+            }
+        }
 
         if (runtime->peaks)
         {

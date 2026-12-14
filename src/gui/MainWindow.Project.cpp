@@ -249,9 +249,14 @@ void MainWindow::rebuildGraphFromProject(const host::persist::Project& project,
                             }
                         }
                         node->setParameters(params);
+                        for (const auto& p : params)
+                            if (p.id == "bypass")
+                                node->setBypassed(p.value >= 0.5);
                     }
                 }
             }
+            if (definition.extraState.isNotEmpty())
+                node->loadExtraState(definition.extraState.toStdString());
             return node;
         }
 
